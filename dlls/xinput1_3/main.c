@@ -681,6 +681,61 @@ static LRESULT CALLBACK xinput_devnotify_wndproc(HWND hwnd, UINT msg, WPARAM wpa
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
+/* Madeira (ml2173): tell the program when a host pad comes or goes.
+ *
+ * Windows sends WM_DEVICECHANGE (DBT_DEVNODES_CHANGED) to every top-level
+ * window when a device node changes, so a controller plugged in mid-game
+ * reaches the program even if it only polls the slots it saw connected.
+ * Unreal Engine's XInput layer does exactly that: it calls XInputGetState
+ * for an empty slot only after WM_DEVICECHANGE, so a pad paired after the
+ * game started was never seen (Queen's Domain, 2026-12-11). A Madeira session
+ * runs no PlugPlay service, so nothing sent that message. The update thread
+ * below now watches the host slots and posts it to this process's top-level
+ * windows when the set of connected pads changes.
+ * env MADEIRA_XINPUT_DEVNOTIFY=0 turns it off. */
+static BOOL host_pad_connected(DWORD index);
+
+static BOOL host_devnotify_enabled(void)
+{
+    WCHAR value[8];
+    DWORD len = GetEnvironmentVariableW(L"MADEIRA_XINPUT_DEVNOTIFY", value, ARRAY_SIZE(value));
+
+    return !(len == 1 && value[0] == '0');
+}
+
+static DWORD host_pad_mask(void)
+{
+    DWORD i, mask = 0;
+
+    for (i = 0; i < XUSER_MAX_COUNT; i++)
+        if (host_pad_connected(i)) mask |= 1u << i;
+    return mask;
+}
+
+static BOOL CALLBACK host_devnotify_window(HWND hwnd, LPARAM lparam)
+{
+    DWORD pid = 0;
+
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    if (PostMessageW(hwnd, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0)) ++*(UINT *)lparam;
+    return TRUE;
+}
+
+static void host_devnotify_check(DWORD *last_mask)
+{
+    static LONG said;
+    DWORD mask = host_pad_mask();
+    UINT windows = 0;
+
+    if (mask == *last_mask) return;
+    EnumWindows(host_devnotify_window, (LPARAM)&windows);
+    if (InterlockedIncrement(&said) <= 16)
+        ERR("[xinput] ml2173 host pads 0x%lx -> 0x%lx: WM_DEVICECHANGE(DBT_DEVNODES_CHANGED) posted to %u window(s)\n",
+            *last_mask, mask, windows);
+    *last_mask = mask;
+}
+
 static DWORD WINAPI hid_update_thread_proc(void *param)
 {
     struct xinput_controller *devices[XUSER_MAX_COUNT + 1];
@@ -702,8 +757,14 @@ static DWORD WINAPI hid_update_thread_proc(void *param)
     HDEVNOTIFY notif;
     HWND hwnd;
     MSG msg;
+    /* ml2173: the HID list is rescanned every 2 s as before; the host slots
+     * are cheap to read and are checked every 250 ms. */
+    BOOL devnotify = host_devnotify_enabled();
+    DWORD host_mask = host_pad_mask(), timeout = devnotify ? 250 : 2000, last_scan;
 
     SetThreadDescription(GetCurrentThread(), L"wine_xinput_hid_update");
+    ERR("[xinput] ml2173 pad watcher started: host pads 0x%lx, device-change notices %s\n",
+        host_mask, devnotify ? "on" : "off (MADEIRA_XINPUT_DEVNOTIFY=0)");
 
     RegisterClassExW(&cls);
     hwnd = CreateWindowExW(0, cls.lpszClassName, NULL, 0, 0, 0, 0, 0,
@@ -711,12 +772,18 @@ static DWORD WINAPI hid_update_thread_proc(void *param)
     notif = RegisterDeviceNotificationW(hwnd, &filter, DEVICE_NOTIFY_WINDOW_HANDLE);
 
     update_controller_list();
+    last_scan = GetTickCount();
     SetEvent(start_event);
 
     do
     {
         if (ret == count) while (PeekMessageW(&msg, hwnd, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
-        if (ret == WAIT_TIMEOUT) update_controller_list();
+        if (ret == WAIT_TIMEOUT && GetTickCount() - last_scan >= 2000)
+        {
+            update_controller_list();
+            last_scan = GetTickCount();
+        }
+        if (devnotify) host_devnotify_check(&host_mask);
         if (ret < count - 1) read_controller_state(devices[ret]);
 
         count = 0;
@@ -734,7 +801,7 @@ static DWORD WINAPI hid_update_thread_proc(void *param)
         }
         events[count++] = update_event;
     }
-    while ((ret = MsgWaitForMultipleObjectsEx(count, events, 2000, QS_ALLINPUT, MWMO_ALERTABLE)) <= count ||
+    while ((ret = MsgWaitForMultipleObjectsEx(count, events, timeout, QS_ALLINPUT, MWMO_ALERTABLE)) <= count ||
             ret == WAIT_TIMEOUT);
 
     ERR("wait failed in the update thread, ret %lu, error %lu\n", ret, GetLastError());
