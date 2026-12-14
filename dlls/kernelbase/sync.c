@@ -58,6 +58,49 @@ static ULONGLONG madeira_interrupt_time(void)
            counter.QuadPart % freq.QuadPart * 10000000 / freq.QuadPart;
 }
 
+#if defined(__aarch64__) || defined(__arm64ec__)
+/* madeira-bcd MADEIRA_USD_DIRECT (adapted from thebcd69/bcd-games): read
+ * KUSER_SHARED_DATA->TickCount directly from its real host mapping (queried once
+ * per process via NtQueryInformationProcess class 1011) instead of taking a
+ * syscall or Mach fault per call. Falls back to madeira_interrupt_time() when
+ * MADEIRA_USD_DIRECT=0 or MADEIRA_USD_TIME=0. */
+static const struct _KUSER_SHARED_DATA *madeira_usd_cache;
+
+static const struct _KUSER_SHARED_DATA *madeira_get_usd(void)
+{
+    const struct _KUSER_SHARED_DATA *usd = __atomic_load_n( &madeira_usd_cache, __ATOMIC_ACQUIRE );
+
+    if (!usd)
+    {
+        ULONG_PTR real = 0;
+
+        if (NtQueryInformationProcess( GetCurrentProcess(), (PROCESSINFOCLASS)1011, &real, sizeof(real), NULL ))
+        {
+            usd = (const struct _KUSER_SHARED_DATA *)(ULONG_PTR)-1;
+            __atomic_store_n( &madeira_usd_cache, usd, __ATOMIC_RELEASE );
+            return NULL;
+        }
+        if (!real) return NULL;   /* not mapped yet: ask again next call */
+        usd = (const struct _KUSER_SHARED_DATA *)real;
+        __atomic_store_n( &madeira_usd_cache, usd, __ATOMIC_RELEASE );
+    }
+    if (usd == (const struct _KUSER_SHARED_DATA *)(ULONG_PTR)-1) return NULL;
+    return usd;
+}
+
+static ULONGLONG madeira_read_tick_count(const struct _KUSER_SHARED_DATA *usd)
+{
+    ULONG high, low;
+    do
+    {
+        high = __atomic_load_n( &usd->TickCount.High1Time, __ATOMIC_ACQUIRE );
+        low  = __atomic_load_n( &usd->TickCount.LowPart, __ATOMIC_ACQUIRE );
+    }
+    while (high != __atomic_load_n( &usd->TickCount.High2Time, __ATOMIC_ACQUIRE ));
+    return ((ULONGLONG)high << 32) | low;
+}
+#endif
+
 /* check if current version is NT or Win95 */
 static inline BOOL is_version_nt(void)
 {
@@ -198,6 +241,10 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetSystemTimes( FILETIME *idle, FILETIME *kernel, 
 ULONG WINAPI DECLSPEC_HOTPATCH GetTickCount(void)
 {
     /* note: we ignore TickCountMultiplier */
+#if defined(__aarch64__) || defined(__arm64ec__)
+    const struct _KUSER_SHARED_DATA *usd = madeira_get_usd();
+    if (usd) return (ULONG)madeira_read_tick_count( usd );
+#endif
     return (ULONG)(madeira_interrupt_time() / 10000);   /* ml1232 */
 }
 
@@ -208,6 +255,10 @@ ULONG WINAPI DECLSPEC_HOTPATCH GetTickCount(void)
 ULONGLONG WINAPI DECLSPEC_HOTPATCH GetTickCount64(void)
 {
     /* note: we ignore TickCountMultiplier */
+#if defined(__aarch64__) || defined(__arm64ec__)
+    const struct _KUSER_SHARED_DATA *usd = madeira_get_usd();
+    if (usd) return madeira_read_tick_count( usd );
+#endif
     return madeira_interrupt_time() / 10000;   /* ml1232 */
 }
 

@@ -128,6 +128,10 @@ struct thread
      * applies a SetThreadContext only while both are unchanged. */
     unsigned long long     ios_ctx_frame;
     unsigned int           ios_ctx_seq;
+    /* madeira-bcd: wineserver-sendport-cache-v1 (Upstream Madeira #656, TimmyTurner51): cached Mach control port send right
+     * for send_thread_signal(). Appended at the END of the WINE_IOS block to preserve frozen offsets
+     * in libwineserver.a's prebuilt objects. 0 == MACH_PORT_NULL. */
+    unsigned int           ios_send_port;
 #endif
 };
 

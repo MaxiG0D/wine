@@ -459,6 +459,7 @@ static inline void init_thread_structure( struct thread *thread )
     thread->ios_start_pending  = 0;   /* same 0x55 poisoning as above */
     thread->ios_ctx_frame      = 0;
     thread->ios_ctx_seq        = 0;
+    thread->ios_send_port      = 0;   /* madeira-bcd: wineserver-sendport-cache-v1 */
 #endif
     thread->dbg_hidden      = 0;
     thread->bypass_proc_suspend = 0;
@@ -705,6 +706,12 @@ static void destroy_thread( struct object *obj )
     struct thread *thread = (struct thread *)obj;
     assert( obj->ops == &thread_ops );
 
+#ifdef WINE_IOS
+    {   /* madeira-bcd: wineserver-sendport-cache-v1: drop the cached Mach send right before destroying the thread. */
+        extern void release_thread_send_port( struct thread * );
+        release_thread_send_port( thread );
+    }
+#endif
     list_remove( &thread->entry );
     cleanup_thread( thread );
     release_object( thread->process );

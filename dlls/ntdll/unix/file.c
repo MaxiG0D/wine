@@ -556,6 +556,70 @@ static int xattr_fget( int filedes, const char *name, void *value, size_t size )
 #endif
 }
 
+#ifdef WINE_IOS
+/* madeira-bcd: madeira_xattr_pair (tools/patch-wine-file-xattr-one-list.py, engine review 2026-11-18). get_file_info and fd_get_file_info read
+ * two extended attributes of one file, the reparse tag and then the DOS attributes, and each read listed the file's attribute names
+ * first (xattr_exists): two lists of the same file for every directory entry and every attribute query. One list answers both.
+ * has[n] is what xattr_exists would have returned for name n (listed; or the list did not fit, ERANGE: ask for the value as before),
+ * err[n] the errno it would have left. MADEIRA_XATTR_ONE_LIST=0 lists once per name again. */
+struct madeira_xattr_pair { int valid, has[2], err[2]; };
+
+static int madeira_xattr_one_list(void)
+{
+    static int on = -1;
+
+    if (on < 0)
+    {
+        const char *e = getenv( "MADEIRA_XATTR_ONE_LIST" );
+        on = !(e && e[0] == '0' && !e[1]);
+    }
+    return on;
+}
+
+static void madeira_xattr_pair_list( const char *path, int filedes, const char *name0, const char *name1,
+                                     struct madeira_xattr_pair *pair )
+{
+    char xattrs[1024];
+    ssize_t i = 0, ret;
+
+    pair->valid = 0;
+    if (!madeira_xattr_one_list()) return;
+    if (path)
+        ret = listxattr( path, xattrs, sizeof(xattrs), 0 );
+    else
+        ret = flistxattr( filedes, xattrs, sizeof(xattrs), 0 );
+    pair->valid = 1;
+    if (ret == -1)
+    {
+        pair->has[0] = pair->has[1] = errno == ERANGE;
+        pair->err[0] = pair->err[1] = errno;
+        return;
+    }
+    pair->has[0] = pair->has[1] = 0;
+    pair->err[0] = pair->err[1] = ENOATTR;
+    while (i < ret)
+    {
+        if (!strcmp( name0, &xattrs[i] )) pair->has[0] = 1;
+        if (!strcmp( name1, &xattrs[i] )) pair->has[1] = 1;
+        i += strlen(&xattrs[i]) + 1;
+    }
+}
+
+/* xattr_get (path) or xattr_fget (no path) for name number n of a listed pair */
+static int madeira_xattr_pair_get( const char *path, int filedes, const struct madeira_xattr_pair *pair, int n,
+                                   const char *name, void *value, size_t size )
+{
+    if (!pair->valid)
+        return path ? xattr_get( path, name, value, size ) : xattr_fget( filedes, name, value, size );
+    if (!pair->has[n])
+    {
+        errno = pair->err[n];
+        return -1;
+    }
+    return path ? getxattr( path, name, value, size, 0, 0 ) : fgetxattr( filedes, name, value, size, 0, 0 );
+}
+#endif
+
 
 /* get space from the current directory data buffer, allocating a new one if necessary */
 static void *get_dir_data_space( struct dir_data *data, unsigned int size )
@@ -2223,14 +2287,24 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
         }
     }
 
+#ifdef WINE_IOS
+    struct madeira_xattr_pair madeira_xp;
+    madeira_xattr_pair_list( NULL, fd, XATTR_REPARSE, SAMBA_XATTR_DOS_ATTRIB, &madeira_xp );
+    attr_len = madeira_xattr_pair_get( NULL, fd, &madeira_xp, 0, XATTR_REPARSE, buffer, sizeof(buffer) );
+#else
     attr_len = xattr_fget( fd, XATTR_REPARSE, buffer, sizeof(buffer) );
+#endif
     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
     {
         *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
         if (reparse_tag) memcpy( reparse_tag, buffer, sizeof(ULONG) );
     }
 
+#ifdef WINE_IOS
+    attr_len = madeira_xattr_pair_get( NULL, fd, &madeira_xp, 1, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
+#else
     attr_len = xattr_fget( fd, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
+#endif
     if (attr_len != -1)
         *attr |= parse_samba_dos_attrib_data( attr_data, attr_len );
     else
@@ -2340,14 +2414,24 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
     }
     *attr |= get_file_attributes( st );
 
+#ifdef WINE_IOS
+    struct madeira_xattr_pair madeira_xp;
+    madeira_xattr_pair_list( path, -1, XATTR_REPARSE, SAMBA_XATTR_DOS_ATTRIB, &madeira_xp );
+    attr_len = madeira_xattr_pair_get( path, -1, &madeira_xp, 0, XATTR_REPARSE, buffer, sizeof(buffer) );
+#else
     attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
+#endif
     if (attr_len >= 0 && attr_len >= sizeof(ULONG))
     {
         *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
         if (reparse_tag) memcpy( reparse_tag, buffer, sizeof(ULONG) );
     }
 
+#ifdef WINE_IOS
+    attr_len = madeira_xattr_pair_get( path, -1, &madeira_xp, 1, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
+#else
     attr_len = xattr_get( path, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
+#endif
     if (attr_len != -1)
         *attr |= parse_samba_dos_attrib_data( attr_data, attr_len );
     else
