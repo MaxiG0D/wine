@@ -138,11 +138,19 @@ static const BYTE tls_get_x64[] =
 };
 #define TLS_GET_SLOT 0x23
 
+/* GetCurrentThreadId: read TEB->ClientId.UniqueThread directly in x64 (9 bytes, fits in FFS). */
+static const BYTE tid_get_x64[] =
+{
+    0x65,0x8b,0x04,0x25,0x48,0x00,0x00,0x00,  /* mov eax, dword ptr gs:[48h] */
+    0xc3,                                     /* ret */
+};
+
 /* Byte counts checked against an assembler listing (clang -c, llvm-objdump). */
 C_ASSERT( sizeof(cs_enter_x64) == 0x44 && CS_ENTER_SLOT + 8 == sizeof(cs_enter_x64) );
 C_ASSERT( sizeof(cs_leave_x64) == 0x4a && CS_LEAVE_SLOW_SLOT + 8 == sizeof(cs_leave_x64) );
 C_ASSERT( sizeof(cs_tryenter_x64) == 0x3f );
 C_ASSERT( sizeof(tls_get_x64) == 0x2b && TLS_GET_SLOT + 8 == sizeof(tls_get_x64) );
+C_ASSERT( sizeof(tid_get_x64) == 9 && sizeof(tid_get_x64) <= X64_FFS_SIZE );
 
 /* Read once at startup. Unset means `dflt`; "1" on, anything else off. */
 static BOOL flag( const WCHAR *name, BOOL dflt )
@@ -221,16 +229,18 @@ static BYTE *x64_fp_find_ffs( HMODULE module, const char *name, void **ec_target
     return NULL;
 }
 
-/* Overwrite an FFS with `jmp qword ptr [rip+0]; dq stub` (14 bytes, the FFS's size). */
-static BOOL x64_fp_redirect( BYTE *ffs, const void *stub )
+/* Overwrite an FFS in place with a short x64 routine (<= X64_FFS_SIZE bytes, padded with int3). */
+static BOOL x64_fp_write_inline( BYTE *ffs, const BYTE *stub, SIZE_T len )
 {
-    BYTE code[X64_FFS_SIZE] = { 0xff, 0x25, 0, 0, 0, 0 };
+    BYTE code[X64_FFS_SIZE];
     void *addr = ffs;
     SIZE_T size = X64_FFS_SIZE;
     ULONG old, tmp;
     NTSTATUS status;
 
-    memcpy( code + 6, &stub, sizeof(stub) );
+    if (len > sizeof(code)) return FALSE;
+    memset( code, 0xcc, sizeof(code) );
+    memcpy( code, stub, len );
     if ((status = NtProtectVirtualMemory( GetCurrentProcess(), &addr, &size, PAGE_EXECUTE_READWRITE, &old )))
     {
         ERR( "[cs-x64] protect %p -> rwx failed %lx\n", ffs, status );
@@ -241,6 +251,15 @@ static BOOL x64_fp_redirect( BYTE *ffs, const void *stub )
     NtProtectVirtualMemory( GetCurrentProcess(), &addr, &size, old, &tmp );  /* iOS: syncs the pool copy */
     NtFlushInstructionCache( GetCurrentProcess(), ffs, X64_FFS_SIZE );      /* the emulator drops its blocks */
     return TRUE;
+}
+
+/* Overwrite an FFS with `jmp qword ptr [rip+0]; dq stub` (14 bytes, the FFS's size). */
+static BOOL x64_fp_redirect( BYTE *ffs, const void *stub )
+{
+    BYTE code[X64_FFS_SIZE] = { 0xff, 0x25, 0, 0, 0, 0 };
+
+    memcpy( code + 6, &stub, sizeof(stub) );
+    return x64_fp_write_inline( ffs, code, sizeof(code) );
 }
 
 /* `slot`: offset of the 8-byte address after a `jmp [rip]`. */
@@ -256,9 +275,12 @@ static void madeira_x64_fastpath_install(void)
      * released inside the x64 JIT code instead of a round trip into native ntdll (~100 cycles each,
      * millions of calls a second in Dark Souls III); contention still goes to Wine's code. Read when a 64-bit program starts. */
     BOOL cs = flag( L"MADEIRA_CS_X64", false );
-    /* x64 fast path for TlsGetValue (kernelbase). Default off (experimental). 1: a TLS
-     * index below 64 is read in the x64 JIT code, without a round trip into native code. Read when a 64-bit program starts. */
-    BOOL tls = flag( L"MADEIRA_TLS_X64", false );
+    /* x64 fast path for TlsGetValue (kernelbase). Default on. 1 (or unset): a TLS
+     * index below 64 is read in the x64 JIT code, without a round trip into native code. 0: restore the ARM64EC round trip. Read when a 64-bit program starts. */
+    BOOL tls = flag( L"MADEIRA_TLS_X64", TRUE );
+    /* x64 fast path for GetCurrentThreadId (kernel32 and kernelbase). Default on.
+     * 0: restore the ARM64EC round trip. Read when a 64-bit program starts. */
+    BOOL tid = flag( L"MADEIRA_TID_X64", TRUE );
     BYTE *enter_ffs = NULL, *leave_ffs = NULL, *try_ffs = NULL, *unwait_ffs = NULL, *tls_ffs = NULL;
     void *enter_ec = NULL, *leave_ec = NULL, *try_ec = NULL, *unwait_ec = NULL, *tls_ec = NULL;
     BYTE *page = NULL;
@@ -266,6 +288,27 @@ static void madeira_x64_fastpath_install(void)
     ULONG old;
     HMODULE ntdll = NULL, kernelbase = NULL, kernel32 = NULL;
     UNICODE_STRING us;
+
+    if (tid)
+    {
+        BYTE *k32_ffs = NULL, *kbase_ffs = NULL;
+        void *unused_ec = NULL;
+        BOOL k32_ok = FALSE, kbase_ok = FALSE;
+
+        RtlInitUnicodeString( &us, L"kernel32.dll" );
+        LdrGetDllHandle( NULL, 0, &us, &kernel32 );
+        if ((k32_ffs = x64_fp_find_ffs( kernel32, "GetCurrentThreadId", &unused_ec )))
+            k32_ok = x64_fp_write_inline( k32_ffs, tid_get_x64, sizeof(tid_get_x64) );
+
+        RtlInitUnicodeString( &us, L"kernelbase.dll" );
+        LdrGetDllHandle( NULL, 0, &us, &kernelbase );
+        if ((kbase_ffs = x64_fp_find_ffs( kernelbase, "GetCurrentThreadId", &unused_ec )))
+            kbase_ok = x64_fp_write_inline( kbase_ffs, tid_get_x64, sizeof(tid_get_x64) );
+
+        ERR( "[tid-x64] v1 k32=%p(%s) kbase=%p(%s)\n",
+             k32_ffs, k32_ok ? "patched" : "skipped",
+             kbase_ffs, kbase_ok ? "patched" : "skipped" );
+    }
 
     if (!cs && !tls) return;
 

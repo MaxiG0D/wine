@@ -405,6 +405,10 @@ static inline ULONGLONG qpc_read_cntvct(void)
 
 static inline ULONGLONG qpc_to_ticks( ULONGLONG c )
 {
+    /* Apple Silicon cntfrq_el0 is 24 MHz: c * 10M / 24M == (c * 5) / 12.
+     * Constant / 12 compiles to umulh + lsr (zero udiv) and is bit-exact for c < 2^61. */
+    if (qpc_freq == 24000000 && c < (1ULL << 61))
+        return (c * 5) / 12;
     return (c / qpc_freq) * TICKSPERSEC + (c % qpc_freq) * TICKSPERSEC / qpc_freq;
 }
 
@@ -434,11 +438,12 @@ BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter
         c = c1;
     }
     counter->QuadPart = (LONGLONG)qpc_to_ticks( c ) + qpc_offset;
+    if (!ios_qpc_hist_off)
     {   /* ml1131: per-thread gap between successive reads (spin loop or not?).
          * Plain stores into the calling thread's slot; a tid-hash collision only
          * blurs the histogram. Buckets: < 1, 10, 100 us, < 1 ms, >= 1 ms. */
         static ULONGLONG t1, t10, t100, t1000;
-        DWORD tid = GetCurrentThreadId();
+        DWORD tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
         struct ios_xp_nt_qpc *q = &ios_xp_nt.qpc[(tid >> 2) & 255];
         if (!t1) { ios_xp_nt_init(); t1 = qpc_freq / 1000000; t10 = t1 * 10; t100 = t1 * 100; t1000 = t1 * 1000; }
         if (q->tid != tid) { q->tid = tid; q->last = c; q->calls = 0; memset( q->hist, 0, sizeof(q->hist) ); }

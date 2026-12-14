@@ -855,8 +855,23 @@ struct srw_lock
      * must not be the first element in the structure.
      */
     unsigned short owners;
+#ifdef _WIN64
+    /* Number of shared waiters blocked in RtlAcquireSRWLockShared so
+     * RtlReleaseSRWLockExclusive can skip RtlWakeAddressAll when uncontended. */
+    LONG shared_waiters;
+#endif
 };
+#ifdef _WIN64
+C_ASSERT( sizeof(struct srw_lock) == sizeof(RTL_SRWLOCK) );
+typedef LONG64 srw_word_t;
+#define srw_cmpxchg(p, n, o) InterlockedCompareExchange64( (p), (n), (o) )
+#define srw_load(p) (*(volatile LONG64 *)(p))
+#else
 C_ASSERT( sizeof(struct srw_lock) == 4 );
+typedef LONG srw_word_t;
+#define srw_cmpxchg(p, n, o) InterlockedCompareExchange( (p), (n), (o) )
+#define srw_load(p) (*(volatile LONG *)(p))
+#endif
 
 /***********************************************************************
  *              RtlInitializeSRWLock (NTDLL.@)
@@ -893,7 +908,7 @@ static struct ios_srw_ring_ent ios_srw_ring[512];
 static LONG ios_srw_ring_idx;
 static const char * const ios_srw_mode_name[4] = { "acqX", "relX", "acqS", "relS" };
 
-/* env.MADEIRA_SYNC_LEAN = 1 (off by default) drops the diagnostic bookkeeping on
+/* env.MADEIRA_SYNC_LEAN = 1 (default on; 0 disables) drops the diagnostic bookkeeping on
  * the SRW lock and WaitOnAddress hot paths: the SRW history ring above (one
  * interlocked increment of a single process-wide counter per acquire/release)
  * and the [xp-api] WaitOnAddress/wake1/wakeAll counters. A game releasing SRW
@@ -902,6 +917,7 @@ static const char * const ios_srw_mode_name[4] = { "acqX", "relX", "acqS", "relS
  * history and [xp-api] shows WaitOnAddress/wake1/wakeAll as 0. Locking itself is
  * unchanged. Read once by the loader, before application threads run. */
 static BOOL ios_sync_lean;
+BOOL ios_qpc_hist_off;
 
 void sync_init_madeira_lean(void)
 {
@@ -910,11 +926,25 @@ void sync_init_madeira_lean(void)
 
     RtlInitUnicodeString( &name, L"MADEIRA_SYNC_LEAN" );
     value.Buffer = buffer;
+    value.Length = 0;
     value.MaximumLength = sizeof(buffer);
-    if (RtlQueryEnvironmentVariable_U( NULL, &name, &value ) ||
-        value.Length != sizeof(WCHAR) || buffer[0] != '1') return;
-    ios_sync_lean = TRUE;
-    ERR( "[sync-lean] MADEIRA_SYNC_LEAN=1: SRW history ring and WaitOnAddress counters off\n" );
+    if (!(!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+          value.Length == sizeof(WCHAR) && buffer[0] == '0'))
+    {
+        ios_sync_lean = TRUE;
+        ios_qpc_hist_off = TRUE;
+        ERR( "[sync-lean] MADEIRA_SYNC_LEAN=1 (default; 0 disables): SRW history ring, WaitOnAddress counters, and QPC histogram off\n" );
+    }
+
+    RtlInitUnicodeString( &name, L"MADEIRA_PROBES" );
+    value.Buffer = buffer;
+    value.Length = 0;
+    value.MaximumLength = sizeof(buffer);
+    if (!RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
+        value.Length == sizeof(WCHAR) && buffer[0] == '0')
+    {
+        ios_qpc_hist_off = TRUE;
+    }
 }
 
 static void ios_srw_note( const void *lock, unsigned int mode )
@@ -955,19 +985,26 @@ static void ios_srw_dump_park( const void *addr )
 
 void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
 {
-    union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
+    union { RTL_SRWLOCK *rtl; struct srw_lock *s; srw_word_t *l; } u = { lock };
+    union { struct srw_lock s; srw_word_t l; } fast_new = {{ 1, 1 }};
+
+    if (srw_cmpxchg( u.l, fast_new.l, 0 ) == 0)
+    {
+        ios_srw_note( lock, 0 );
+        return;
+    }
 
     InterlockedExchangeAdd16( &u.s->exclusive_waiters, 2 );
 
     for (;;)
     {
-        union { struct srw_lock s; LONG l; } old, new;
+        union { struct srw_lock s; srw_word_t l; } old, new;
         BOOL wait;
 
         do
         {
-            old.s = *u.s;
-            new.s = old.s;
+            old.l = srw_load( u.l );
+            new = old;
 
             if (!old.s.owners)
             {
@@ -981,7 +1018,7 @@ void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
             {
                 wait = TRUE;
             }
-        } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
+        } while (srw_cmpxchg( u.l, new.l, old.l ) != old.l);
 
         if (!wait)
         {
@@ -1001,16 +1038,61 @@ void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
  */
 void WINAPI RtlAcquireSRWLockShared( RTL_SRWLOCK *lock )
 {
-    union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
+    union { RTL_SRWLOCK *rtl; struct srw_lock *s; srw_word_t *l; } u = { lock };
+#ifdef _WIN64
+    BOOL waiting = FALSE;
 
     for (;;)
     {
-        union { struct srw_lock s; LONG l; } old, new;
+        union { struct srw_lock s; srw_word_t l; } old, new;
+        BOOL wait, need_cas;
+
+        do
+        {
+            old.l = srw_load( u.l );
+            new = old;
+
+            if (!old.s.exclusive_waiters)
+            {
+                /* Not locked exclusive, and no exclusive waiters.
+                 * We can try to grab it. */
+                ++new.s.owners;
+                if (waiting) --new.s.shared_waiters;
+                wait = FALSE;
+                need_cas = TRUE;
+            }
+            else
+            {
+                wait = TRUE;
+                if (!waiting)
+                {
+                    ++new.s.shared_waiters;
+                    need_cas = TRUE;
+                }
+                else
+                {
+                    need_cas = FALSE;
+                }
+            }
+        } while (need_cas && srw_cmpxchg( u.l, new.l, old.l ) != old.l);
+
+        if (!wait)
+        {
+            ios_srw_note( lock, 2 );
+            return;
+        }
+        waiting = TRUE;
+        RtlWaitOnAddress( u.s, &new.s, sizeof(struct srw_lock), NULL );
+    }
+#else
+    for (;;)
+    {
+        union { struct srw_lock s; srw_word_t l; } old, new;
         BOOL wait;
 
         do
         {
-            old.s = *u.s;
+            old.l = srw_load( u.l );
             new = old;
 
             if (!old.s.exclusive_waiters)
@@ -1024,7 +1106,7 @@ void WINAPI RtlAcquireSRWLockShared( RTL_SRWLOCK *lock )
             {
                 wait = TRUE;
             }
-        } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
+        } while (srw_cmpxchg( u.l, new.l, old.l ) != old.l);
 
         if (!wait)
         {
@@ -1033,6 +1115,7 @@ void WINAPI RtlAcquireSRWLockShared( RTL_SRWLOCK *lock )
         }
         RtlWaitOnAddress( u.s, &new.s, sizeof(struct srw_lock), NULL );
     }
+#endif
 }
 
 /***********************************************************************
@@ -1040,25 +1123,30 @@ void WINAPI RtlAcquireSRWLockShared( RTL_SRWLOCK *lock )
  */
 void WINAPI RtlReleaseSRWLockExclusive( RTL_SRWLOCK *lock )
 {
-    union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
-    union { struct srw_lock s; LONG l; } old, new;
+    union { RTL_SRWLOCK *rtl; struct srw_lock *s; srw_word_t *l; } u = { lock };
+    union { struct srw_lock s; srw_word_t l; } old, new;
 
     do
     {
-        old.s = *u.s;
+        old.l = srw_load( u.l );
         new = old;
 
         if (!(old.s.exclusive_waiters & 1)) ERR("Lock %p is not owned exclusive!\n", lock);
 
         new.s.owners = 0;
         new.s.exclusive_waiters &= ~1;
-    } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
+    } while (srw_cmpxchg( u.l, new.l, old.l ) != old.l);
 
     ios_srw_note( lock, 1 );
     if (new.s.exclusive_waiters)
         RtlWakeAddressSingle( &u.s->owners );
+#ifdef _WIN64
+    else if (new.s.shared_waiters)
+        RtlWakeAddressAll( u.s );
+#else
     else
         RtlWakeAddressAll( u.s );
+#endif
 }
 
 /***********************************************************************
@@ -1066,22 +1154,22 @@ void WINAPI RtlReleaseSRWLockExclusive( RTL_SRWLOCK *lock )
  */
 void WINAPI RtlReleaseSRWLockShared( RTL_SRWLOCK *lock )
 {
-    union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
-    union { struct srw_lock s; LONG l; } old, new;
+    union { RTL_SRWLOCK *rtl; struct srw_lock *s; srw_word_t *l; } u = { lock };
+    union { struct srw_lock s; srw_word_t l; } old, new;
 
     do
     {
-        old.s = *u.s;
+        old.l = srw_load( u.l );
         new = old;
 
         if (old.s.exclusive_waiters & 1) ERR("Lock %p is owned exclusive!\n", lock);
         else if (!old.s.owners) ERR("Lock %p is not owned shared!\n", lock);
 
         --new.s.owners;
-    } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
+    } while (srw_cmpxchg( u.l, new.l, old.l ) != old.l);
 
     ios_srw_note( lock, 3 );
-    if (!new.s.owners)
+    if (!new.s.owners && new.s.exclusive_waiters)
         RtlWakeAddressSingle( &u.s->owners );
 }
 
@@ -1094,14 +1182,14 @@ void WINAPI RtlReleaseSRWLockShared( RTL_SRWLOCK *lock )
  */
 BOOLEAN WINAPI RtlTryAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
 {
-    union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
-    union { struct srw_lock s; LONG l; } old, new;
+    union { RTL_SRWLOCK *rtl; struct srw_lock *s; srw_word_t *l; } u = { lock };
+    union { struct srw_lock s; srw_word_t l; } old, new;
     BOOLEAN ret;
 
     do
     {
-        old.s = *u.s;
-        new.s = old.s;
+        old.l = srw_load( u.l );
+        new = old;
 
         if (!old.s.owners)
         {
@@ -1114,7 +1202,7 @@ BOOLEAN WINAPI RtlTryAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
         {
             ret = FALSE;
         }
-    } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
+    } while (srw_cmpxchg( u.l, new.l, old.l ) != old.l);
 
     if (ret) ios_srw_note( lock, 0 );
     return ret;
@@ -1125,14 +1213,14 @@ BOOLEAN WINAPI RtlTryAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
  */
 BOOLEAN WINAPI RtlTryAcquireSRWLockShared( RTL_SRWLOCK *lock )
 {
-    union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
-    union { struct srw_lock s; LONG l; } old, new;
+    union { RTL_SRWLOCK *rtl; struct srw_lock *s; srw_word_t *l; } u = { lock };
+    union { struct srw_lock s; srw_word_t l; } old, new;
     BOOLEAN ret;
 
     do
     {
-        old.s = *u.s;
-        new.s = old.s;
+        old.l = srw_load( u.l );
+        new = old;
 
         if (!old.s.exclusive_waiters)
         {
@@ -1145,7 +1233,7 @@ BOOLEAN WINAPI RtlTryAcquireSRWLockShared( RTL_SRWLOCK *lock )
         {
             ret = FALSE;
         }
-    } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
+    } while (srw_cmpxchg( u.l, new.l, old.l ) != old.l);
 
     if (ret) ios_srw_note( lock, 2 );
     return ret;
