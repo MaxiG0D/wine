@@ -127,10 +127,14 @@ extern BOOL ios_qpc_hist_off;
 
 struct ios_qpc_x64_state
 {
-    volatile LONG ready;       /* 1 once cntfrq==24MHz, sync_lean on, and synced */
-    ULONG tsc_shift;           /* log2(cpuid 0x15 EBX/EAX), ~0U until probed in x64 */
-    volatile LONG64 offset;    /* qpc_offset in 100ns ticks */
-    volatile ULONGLONG last_sync; /* cntvct_el0 at last NtQueryPerformanceCounter sync */
+    volatile LONG ready;          /* +0:  0=uninit, 1=ready (24MHz/1GHz + sync_lean + synced), -1=probe failed */
+    ULONG tsc_shift;              /* +4:  log2(cpuid 0x15 EBX/EAX), ~0U until probed in x64 */
+    volatile LONG64 offset;       /* +8:  qpc_offset in 100ns ticks */
+    volatile ULONGLONG last_sync; /* +16: cntvct_el0 at last NtQueryPerformanceCounter sync */
+    ULONGLONG freq;               /* +24: cntfrq_el0 (24000000 or 1000000000) */
+    ULONGLONG mul;                /* +32: fixed-point 64-bit multiplier for ticks = mulhi(c, mul) >> post_shift */
+    ULONG post_shift;             /* +40: right shift after mul (1 for 24MHz, 6 for 1GHz) */
+    ULONG pad;                    /* +44 */
 };
 #if defined(__aarch64__) || defined(__arm64ec__)
 extern struct ios_qpc_x64_state ios_qpc_x64;

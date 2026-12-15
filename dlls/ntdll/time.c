@@ -395,7 +395,7 @@ LONGLONG WINAPI RtlGetSystemTimePrecise( void )
 static ULONGLONG qpc_freq, qpc_last_sync;
 static LONGLONG qpc_offset;
 static LONG qpc_disabled;
-struct ios_qpc_x64_state ios_qpc_x64 = { 0, ~0U, 0, 0 };
+struct ios_qpc_x64_state ios_qpc_x64 = { 0, ~0U, 0, 0, 0, 0, 0, 0 };
 
 static inline ULONGLONG qpc_read_cntvct(void)
 {
@@ -406,16 +406,38 @@ static inline ULONGLONG qpc_read_cntvct(void)
 
 static inline ULONGLONG qpc_to_ticks( ULONGLONG c )
 {
-    /* Apple Silicon cntfrq_el0 is 24 MHz: c * 10M / 24M == (c * 5) / 12.
-     * Constant / 12 compiles to umulh + lsr (zero udiv) and is bit-exact for c < 2^61. */
+    /* Apple Silicon cntfrq_el0 is 24 MHz (M1-M3/A15-A17) or 1 GHz (M4-M5/A18+, FEAT_ECV).
+     * Constant divisions compile to umulh + lsr (zero udiv):
+     *   24 MHz: c * 10M / 24M == (c * 5) / 12 (bit-exact for c < 2^61).
+     *   1 GHz:  c * 10M / 1G  == c / 100 (bit-exact for all uint64_t). */
     if (qpc_freq == 24000000 && c < (1ULL << 61))
         return (c * 5) / 12;
+    if (qpc_freq == 1000000000)
+        return c / 100;
     return (c / qpc_freq) * TICKSPERSEC + (c % qpc_freq) * TICKSPERSEC / qpc_freq;
+}
+
+static BOOL qpc_x64_params_for_freq( ULONGLONG freq, ULONGLONG *mul, ULONG *post_shift )
+{
+    if (freq == 24000000)
+    {
+        *mul = 0xd555555555555556ULL;
+        *post_shift = 1;
+        return TRUE;
+    }
+    if (freq == 1000000000)
+    {
+        *mul = 0xa3d70a3d70a3d70bULL;
+        *post_shift = 6;
+        return TRUE;
+    }
+    return FALSE;
 }
 
 BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter )
 {
-    ULONGLONG c;
+    ULONGLONG c, qpc_mul;
+    ULONG qpc_post_shift;
 
     if (qpc_disabled) goto slow;
     if (!qpc_freq)
@@ -446,29 +468,36 @@ BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter
         c = c1;
         __atomic_store_n( &ios_qpc_x64.offset, qpc_offset, __ATOMIC_RELAXED );
         __atomic_store_n( &ios_qpc_x64.last_sync, qpc_last_sync, __ATOMIC_RELEASE );
-        if (qpc_freq == 24000000 && ios_qpc_hist_off && !qpc_disabled)
+        if (qpc_x64_params_for_freq( qpc_freq, &qpc_mul, &qpc_post_shift ) && ios_qpc_hist_off && !qpc_disabled)
         {
             LONG r = __atomic_load_n( &ios_qpc_x64.ready, __ATOMIC_RELAXED );
             if (r == 0)
             {
+                __atomic_store_n( &ios_qpc_x64.freq, qpc_freq, __ATOMIC_RELAXED );
+                __atomic_store_n( &ios_qpc_x64.mul, qpc_mul, __ATOMIC_RELAXED );
+                __atomic_store_n( &ios_qpc_x64.post_shift, qpc_post_shift, __ATOMIC_RELAXED );
                 __atomic_store_n( &ios_qpc_x64.ready, 1, __ATOMIC_RELEASE );
                 r = 1;
             }
             if (r < 0 && !(__atomic_fetch_or( &qpc_x64_diag_bits, 2, __ATOMIC_RELAXED ) & 2))
-                ERR( "[qpc-x64] probe failed (sticky disabled): ready=%ld tsc_shift=%lu\n",
-                     (long)r, (unsigned long)__atomic_load_n( &ios_qpc_x64.tsc_shift, __ATOMIC_RELAXED ) );
+                ERR( "[qpc-x64] probe failed (sticky disabled): ready=%ld tsc_shift=%lu freq=%llu\n",
+                     (long)r, (unsigned long)__atomic_load_n( &ios_qpc_x64.tsc_shift, __ATOMIC_RELAXED ),
+                     (unsigned long long)qpc_freq );
             else if (r == 1 && prev_last_sync &&
                      !(__atomic_fetch_or( &qpc_x64_diag_bits, 1, __ATOMIC_RELAXED ) & 1))
-                ERR( "[qpc-x64] resync: ready=%ld tsc_shift=%lu last_sync=%llu\n",
+                ERR( "[qpc-x64] resync: ready=%ld tsc_shift=%lu freq=%llu last_sync=%llu\n",
                      (long)r, (unsigned long)__atomic_load_n( &ios_qpc_x64.tsc_shift, __ATOMIC_RELAXED ),
-                     (unsigned long long)qpc_last_sync );
+                     (unsigned long long)qpc_freq, (unsigned long long)qpc_last_sync );
         }
     }
-    else if (qpc_freq == 24000000 && ios_qpc_hist_off && !qpc_disabled &&
+    else if (qpc_x64_params_for_freq( qpc_freq, &qpc_mul, &qpc_post_shift ) && ios_qpc_hist_off && !qpc_disabled &&
              __atomic_load_n( &ios_qpc_x64.ready, __ATOMIC_RELAXED ) == 0)
     {
         __atomic_store_n( &ios_qpc_x64.offset, qpc_offset, __ATOMIC_RELAXED );
         __atomic_store_n( &ios_qpc_x64.last_sync, qpc_last_sync, __ATOMIC_RELEASE );
+        __atomic_store_n( &ios_qpc_x64.freq, qpc_freq, __ATOMIC_RELAXED );
+        __atomic_store_n( &ios_qpc_x64.mul, qpc_mul, __ATOMIC_RELAXED );
+        __atomic_store_n( &ios_qpc_x64.post_shift, qpc_post_shift, __ATOMIC_RELAXED );
         __atomic_store_n( &ios_qpc_x64.ready, 1, __ATOMIC_RELEASE );
     }
     counter->QuadPart = (LONGLONG)qpc_to_ticks( c ) + qpc_offset;

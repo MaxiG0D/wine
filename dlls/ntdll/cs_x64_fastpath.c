@@ -37,9 +37,13 @@
  * share one section. ARM64EC callers are unaffected (they bind through the
  * redirection metadata, not the FFS bytes).
  *
- * With MADEIRA_TLS_X64=1 kernelbase's TlsGetValue FFS gets the same
- * treatment: index < 64 is read from TEB->TlsSlots in x64, the rest goes to
- * the EC function.
+ * With MADEIRA_TLS_X64=1 kernelbase's TlsGetValue and TlsSetValue FFS get
+ * the same treatment: index < 64 is read/written from TEB->TlsSlots in x64,
+ * the rest goes to the EC function.
+ *
+ * With MADEIRA_CRT_X64=1 hot ucrtbase leaf exports (memcpy/memmove/memset
+ * <=1024B, _finite, and truncf/floorf/ceilf/trunc/floor/ceil) run inline in
+ * x64 instead of bouncing to ARM64EC.
  *
  * Installed once, from load_arm64ec_module() after arm64ec_process_init():
  * the emulator is up and no x64 code has run yet. Any FFS whose bytes are not
@@ -146,17 +150,17 @@ static const BYTE tid_get_x64[] =
 };
 
 /* RtlQueryPerformanceCounter, rcx = LARGE_INTEGER *counter.
- * Reads rdtscp >> tsc_shift (calibrated once from CPUID 0x15) on 24 MHz Apple Silicon
+ * Reads rdtscp >> tsc_shift (calibrated once from CPUID 0x15) on 24 MHz or 1 GHz Apple Silicon
  * when ios_qpc_x64.ready == 1 and <1s since last sync; otherwise tail-calls qpc_slow_slot. */
 static const BYTE qpc_x64[] =
 {
     0x49,0x89,0xc8,                           /* mov r8, rcx */
-    0x4c,0x8b,0x15,0xa6,0x00,0x00,0x00,       /* mov r10, qword ptr [rip + 0xa6] */
-    0x41,0x83,0x3a,0x01,                      /* cmp dword ptr [r10], 1 */
-    0x0f,0x85,0x8c,0x00,0x00,0x00,            /* jne slow */
+    0x4c,0x8b,0x15,0x8e,0x00,0x00,0x00,       /* mov r10, qword ptr [rip + 0x8e] */
+    0x41,0x83,0x3a,0x01,                      /* cmp dword ptr [r10 + 0], 1 */
+    0x75,0x7f,                                /* jne slow */
     0x45,0x8b,0x4a,0x04,                      /* mov r9d, dword ptr [r10 + 4] */
     0x41,0x83,0xf9,0x40,                      /* cmp r9d, 0x40 */
-    0x73,0x4d,                                /* jae probe */
+    0x73,0x40,                                /* jae probe */
     0x0f,0x01,0xf9,                           /* have_shift: rdtscp */
     0x89,0xc0,                                /* mov eax, eax */
     0x48,0xc1,0xe2,0x20,                      /* shl rdx, 32 */
@@ -165,15 +169,14 @@ static const BYTE qpc_x64[] =
     0x48,0xd3,0xe8,                           /* shr rax, cl */
     0x49,0x89,0xc3,                           /* mov r11, rax */
     0x4d,0x2b,0x5a,0x10,                      /* sub r11, qword ptr [r10 + 16] */
-    0x49,0x81,0xfb,0x00,0x36,0x6e,0x01,       /* cmp r11, 24000000 */
-    0x73,0x60,                                /* jae slow */
+    0x4d,0x3b,0x5a,0x18,                      /* cmp r11, qword ptr [r10 + 24] */
+    0x73,0x56,                                /* jae slow */
     0x48,0x89,0xc2,                           /* mov rdx, rax */
     0x48,0xc1,0xea,0x3d,                      /* shr rdx, 61 */
-    0x75,0x57,                                /* jne slow */
-    0x48,0x8d,0x04,0x80,                      /* lea rax, [rax + 4*rax] */
-    0x48,0xba,0xab,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa, /* movabs rdx, 0xaaaaaaaaaaaaaaab */
-    0x48,0xf7,0xe2,                           /* mul rdx */
-    0x48,0xc1,0xea,0x03,                      /* shr rdx, 3 */
+    0x75,0x4d,                                /* jne slow */
+    0x49,0xf7,0x62,0x20,                      /* mul qword ptr [r10 + 32] */
+    0x41,0x8b,0x4a,0x28,                      /* mov ecx, dword ptr [r10 + 40] */
+    0x48,0xd3,0xea,                           /* shr rdx, cl */
     0x49,0x03,0x52,0x08,                      /* add rdx, qword ptr [r10 + 8] */
     0x49,0x89,0x10,                           /* mov qword ptr [r8], rdx */
     0xb8,0x01,0x00,0x00,0x00,                 /* mov eax, 1 */
@@ -184,7 +187,8 @@ static const BYTE qpc_x64[] =
     0x0f,0xa2,                                /* cpuid */
     0x83,0xf8,0x01,                           /* cmp eax, 1 */
     0x75,0x1e,                                /* jne probe_fail */
-    0x81,0xf9,0x00,0x36,0x6e,0x01,            /* cmp ecx, 24000000 */
+    0x89,0xc9,                                /* mov ecx, ecx */
+    0x49,0x3b,0x4a,0x18,                      /* cmp rcx, qword ptr [r10 + 24] */
     0x75,0x16,                                /* jne probe_fail */
     0x85,0xdb,                                /* test ebx, ebx */
     0x74,0x12,                                /* je probe_fail */
@@ -194,17 +198,16 @@ static const BYTE qpc_x64[] =
     0x44,0x0f,0xbc,0xcb,                      /* bsf r9d, ebx */
     0x5b,                                     /* pop rbx */
     0x45,0x89,0x4a,0x04,                      /* mov dword ptr [r10 + 4], r9d */
-    0xeb,0x86,                                /* jmp have_shift */
+    0xeb,0x93,                                /* jmp have_shift */
     0x5b,                                     /* probe_fail: pop rbx */
     0x41,0xc7,0x02,0xff,0xff,0xff,0xff,       /* mov dword ptr [r10], -1 */
     0x4c,0x89,0xc1,                           /* slow: mov rcx, r8 */
-    0xff,0x25,0x0f,0x00,0x00,0x00,            /* jmp qword ptr [rip + 0xf] */
-    0x90,0x90,0x90,0x90,0x90,0x90,0x90,       /* nop padding */
-    0,0,0,0,0,0,0,0,                          /* QPC_STATE_SLOT (+0xb0) */
-    0,0,0,0,0,0,0,0,                          /* QPC_SLOW_SLOT  (+0xb8) */
+    0xff,0x25,0x08,0x00,0x00,0x00,            /* jmp qword ptr [rip + 0x8] */
+    0,0,0,0,0,0,0,0,                          /* QPC_STATE_SLOT (+0x98) */
+    0,0,0,0,0,0,0,0,                          /* QPC_SLOW_SLOT  (+0xa0) */
 };
-#define QPC_STATE_SLOT 0xb0
-#define QPC_SLOW_SLOT  0xb8
+#define QPC_STATE_SLOT 0x98
+#define QPC_SLOW_SLOT  0xa0
 
 /* RtlAcquireSRWLockExclusive, rcx = RTL_SRWLOCK *lock.
  * Fast path: 0 -> {exclusive_waiters=1, owners=1, shared_waiters=0} (0x00010001). */
@@ -323,6 +326,211 @@ static const BYTE srw_try_shared_x64[] =
 };
 #define SRW_TRY_SH_SLOW_SLOT 0x38
 
+/* kernelbase TlsSetValue, ecx = index, rdx = value.
+ * Fast path: index < 64 writes TEB->TlsSlots[index] directly and returns 1
+ * without modifying LastErrorValue (matching Wine kernelbase/thread.c). */
+static const BYTE tls_set_x64[] =
+{
+    0x83,0xf9,0x40,                           /* cmp ecx, 64 */
+    0x73,0x11,                                /* jae slow */
+    0x89,0xc8,                                /* mov eax, ecx */
+    0x65,0x48,0x89,0x14,0xc5,0x80,0x14,0,0,   /* mov qword gs:[1480h + rax*8], rdx */
+    0xb8,0x01,0x00,0x00,0x00,                 /* mov eax, 1 */
+    0xc3,                                     /* ret */
+    0xff,0x25,0x00,0x00,0x00,0x00,            /* slow: jmp qword ptr [rip] */
+    0,0,0,0,0,0,0,0,                          /* TLS_SET_SLOT (+0x1c) */
+};
+#define TLS_SET_SLOT 0x1c
+
+/* Inline 7-byte SSE4.1 rounding stubs for ucrtbase (fit inside X64_FFS_SIZE). */
+static const BYTE round_truncf_x64[] = { 0x66,0x0f,0x3a,0x0a,0xc0,0x0b,0xc3 }; /* roundss xmm0, xmm0, 0x0b; ret */
+static const BYTE round_floorf_x64[] = { 0x66,0x0f,0x3a,0x0a,0xc0,0x09,0xc3 }; /* roundss xmm0, xmm0, 0x09; ret */
+static const BYTE round_ceilf_x64[]  = { 0x66,0x0f,0x3a,0x0a,0xc0,0x0a,0xc3 }; /* roundss xmm0, xmm0, 0x0a; ret */
+static const BYTE round_trunc_x64[]  = { 0x66,0x0f,0x3a,0x0b,0xc0,0x0b,0xc3 }; /* roundsd xmm0, xmm0, 0x0b; ret */
+static const BYTE round_floor_x64[]  = { 0x66,0x0f,0x3a,0x0b,0xc0,0x09,0xc3 }; /* roundsd xmm0, xmm0, 0x09; ret */
+static const BYTE round_ceil_x64[]   = { 0x66,0x0f,0x3a,0x0b,0xc0,0x0a,0xc3 }; /* roundsd xmm0, xmm0, 0x0a; ret */
+
+/* ucrtbase _finite(double x in xmm0): returns 1 if exponent bits < 0x7ff, else 0. */
+static const BYTE finite_x64[] =
+{
+    0x66,0x48,0x0f,0x7e,0xc0,                 /* movq rax, xmm0 */
+    0x48,0xc1,0xe8,0x34,                      /* shr rax, 52 */
+    0x25,0xff,0x07,0x00,0x00,                 /* and eax, 0x7ff */
+    0x3d,0xff,0x07,0x00,0x00,                 /* cmp eax, 0x7ff */
+    0x0f,0x95,0xc0,                           /* setne al */
+    0x0f,0xb6,0xc0,                           /* movzx eax, al */
+    0xc3,                                     /* ret */
+};
+
+/* ucrtbase memcpy / memmove (rcx = dst, rdx = src, r8 = size).
+ * Overlap-safe fast path up to 1024 bytes using volatile registers only
+ * (rax, rcx, rdx, r8, r9, r10, xmm0-xmm3); bulk (>1024B) or backward-overlap
+ * (>64B) tail-calls EC slow_slot with original rcx/rdx/r8 intact. */
+static const BYTE memcopy_x64[] =
+{
+    0x49,0x81,0xf8,0x00,0x04,0x00,0x00,       /* cmp r8, 1024 */
+    0x0f,0x87,0x49,0x01,0x00,0x00,            /* ja slow */
+    0x48,0x89,0xc8,                           /* mov rax, rcx */
+    0x49,0x83,0xf8,0x10,                      /* cmp r8, 16 */
+    0x0f,0x82,0xe7,0x00,0x00,0x00,            /* jb lt16 */
+    0x49,0x83,0xf8,0x20,                      /* cmp r8, 32 */
+    0x0f,0x86,0xc6,0x00,0x00,0x00,            /* jbe sz16_32 */
+    0x49,0x83,0xf8,0x40,                      /* cmp r8, 64 */
+    0x0f,0x86,0x8d,0x00,0x00,0x00,            /* jbe sz33_64 */
+    0x49,0x89,0xc9,                           /* mov r9, rcx */
+    0x49,0x29,0xd1,                           /* sub r9, rdx */
+    0x4d,0x39,0xc1,                           /* cmp r9, r8 */
+    0x0f,0x82,0x19,0x01,0x00,0x00,            /* jb slow (dst >= src && dst-src < n) */
+    0x49,0xf7,0xd9,                           /* neg r9 */
+    0x49,0x83,0xf9,0x40,                      /* cmp r9, 64 */
+    0x0f,0x82,0x0c,0x01,0x00,0x00,            /* jb slow (dst < src && src-dst < 64) */
+    /* loop64: */
+    0xf3,0x0f,0x6f,0x02,                      /* movdqu xmm0, [rdx] */
+    0xf3,0x0f,0x6f,0x4a,0x10,                 /* movdqu xmm1, [rdx + 16] */
+    0xf3,0x0f,0x6f,0x52,0x20,                 /* movdqu xmm2, [rdx + 32] */
+    0xf3,0x0f,0x6f,0x5a,0x30,                 /* movdqu xmm3, [rdx + 48] */
+    0xf3,0x0f,0x7f,0x01,                      /* movdqu [rcx], xmm0 */
+    0xf3,0x0f,0x7f,0x49,0x10,                 /* movdqu [rcx + 16], xmm1 */
+    0xf3,0x0f,0x7f,0x51,0x20,                 /* movdqu [rcx + 32], xmm2 */
+    0xf3,0x0f,0x7f,0x59,0x30,                 /* movdqu [rcx + 48], xmm3 */
+    0x48,0x83,0xc2,0x40,                      /* add rdx, 64 */
+    0x48,0x83,0xc1,0x40,                      /* add rcx, 64 */
+    0x49,0x83,0xe8,0x40,                      /* sub r8, 64 */
+    0x49,0x83,0xf8,0x40,                      /* cmp r8, 64 */
+    0x77,0xc8,                                /* ja loop64 */
+    0xf3,0x42,0x0f,0x6f,0x44,0x02,0xc0,       /* movdqu xmm0, [rdx + r8 - 64] */
+    0xf3,0x42,0x0f,0x6f,0x4c,0x02,0xd0,       /* movdqu xmm1, [rdx + r8 - 48] */
+    0xf3,0x42,0x0f,0x6f,0x54,0x02,0xe0,       /* movdqu xmm2, [rdx + r8 - 32] */
+    0xf3,0x42,0x0f,0x6f,0x5c,0x02,0xf0,       /* movdqu xmm3, [rdx + r8 - 16] */
+    0xf3,0x42,0x0f,0x7f,0x44,0x01,0xc0,       /* movdqu [rcx + r8 - 64], xmm0 */
+    0xf3,0x42,0x0f,0x7f,0x4c,0x01,0xd0,       /* movdqu [rcx + r8 - 48], xmm1 */
+    0xf3,0x42,0x0f,0x7f,0x54,0x01,0xe0,       /* movdqu [rcx + r8 - 32], xmm2 */
+    0xf3,0x42,0x0f,0x7f,0x5c,0x01,0xf0,       /* movdqu [rcx + r8 - 16], xmm3 */
+    0xc3,                                     /* ret */
+    /* sz33_64: */
+    0xf3,0x0f,0x6f,0x02,                      /* movdqu xmm0, [rdx] */
+    0xf3,0x0f,0x6f,0x4a,0x10,                 /* movdqu xmm1, [rdx + 16] */
+    0xf3,0x42,0x0f,0x6f,0x54,0x02,0xe0,       /* movdqu xmm2, [rdx + r8 - 32] */
+    0xf3,0x42,0x0f,0x6f,0x5c,0x02,0xf0,       /* movdqu xmm3, [rdx + r8 - 16] */
+    0xf3,0x0f,0x7f,0x01,                      /* movdqu [rcx], xmm0 */
+    0xf3,0x0f,0x7f,0x49,0x10,                 /* movdqu [rcx + 16], xmm1 */
+    0xf3,0x42,0x0f,0x7f,0x54,0x01,0xe0,       /* movdqu [rcx + r8 - 32], xmm2 */
+    0xf3,0x42,0x0f,0x7f,0x5c,0x01,0xf0,       /* movdqu [rcx + r8 - 16], xmm3 */
+    0xc3,                                     /* ret */
+    /* sz16_32: */
+    0xf3,0x0f,0x6f,0x02,                      /* movdqu xmm0, [rdx] */
+    0xf3,0x42,0x0f,0x6f,0x4c,0x02,0xf0,       /* movdqu xmm1, [rdx + r8 - 16] */
+    0xf3,0x0f,0x7f,0x01,                      /* movdqu [rcx], xmm0 */
+    0xf3,0x42,0x0f,0x7f,0x4c,0x01,0xf0,       /* movdqu [rcx + r8 - 16], xmm1 */
+    0xc3,                                     /* ret */
+    /* lt16: */
+    0x41,0x83,0xf8,0x08,                      /* cmp r8d, 8 */
+    0x72,0x11,                                /* jb lt8 */
+    0x4c,0x8b,0x0a,                           /* mov r9, [rdx] */
+    0x4e,0x8b,0x54,0x02,0xf8,                 /* mov r10, [rdx + r8 - 8] */
+    0x4c,0x89,0x09,                           /* mov [rcx], r9 */
+    0x4e,0x89,0x54,0x01,0xf8,                 /* mov [rcx + r8 - 8], r10 */
+    0xc3,                                     /* ret */
+    /* lt8: */
+    0x41,0x83,0xf8,0x04,                      /* cmp r8d, 4 */
+    0x72,0x11,                                /* jb lt4 */
+    0x44,0x8b,0x0a,                           /* mov r9d, [rdx] */
+    0x46,0x8b,0x54,0x02,0xfc,                 /* mov r10d, [rdx + r8 - 4] */
+    0x44,0x89,0x09,                           /* mov [rcx], r9d */
+    0x46,0x89,0x54,0x01,0xfc,                 /* mov [rcx + r8 - 4], r10d */
+    0xc3,                                     /* ret */
+    /* lt4: */
+    0x41,0x83,0xf8,0x02,                      /* cmp r8d, 2 */
+    0x72,0x15,                                /* jb lt2 */
+    0x66,0x44,0x8b,0x0a,                      /* mov r9w, [rdx] */
+    0x66,0x46,0x8b,0x54,0x02,0xfe,            /* mov r10w, [rdx + r8 - 2] */
+    0x66,0x44,0x89,0x09,                      /* mov [rcx], r9w */
+    0x66,0x46,0x89,0x54,0x01,0xfe,            /* mov [rcx + r8 - 2], r10w */
+    0xc3,                                     /* ret */
+    /* lt2: */
+    0x45,0x85,0xc0,                           /* test r8d, r8d */
+    0x74,0x06,                                /* jz done */
+    0x44,0x8a,0x0a,                           /* mov r9b, [rdx] */
+    0x44,0x88,0x09,                           /* mov [rcx], r9b */
+    /* done: */
+    0xc3,                                     /* ret */
+    /* slow: */
+    0xff,0x25,0x00,0x00,0x00,0x00,            /* jmp qword ptr [rip] */
+    0,0,0,0,0,0,0,0,                          /* MEMCOPY_SLOW_SLOT (+0x15c) */
+};
+#define MEMCOPY_SLOW_SLOT 0x15c
+
+/* ucrtbase memset (rcx = dst, edx = val, r8 = size). Volatile registers only. */
+static const BYTE memset_x64[] =
+{
+    0x49,0x81,0xf8,0x00,0x04,0x00,0x00,       /* cmp r8, 1024 */
+    0x0f,0x87,0xce,0x00,0x00,0x00,            /* ja slow */
+    0x48,0x89,0xc8,                           /* mov rax, rcx */
+    0x4d,0x85,0xc0,                           /* test r8, r8 */
+    0x0f,0x84,0xc1,0x00,0x00,0x00,            /* jz done */
+    0x44,0x0f,0xb6,0xca,                      /* movzx r9d, dl */
+    0x49,0xba,0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01, /* movabs r10, 0x0101010101010101 */
+    0x4d,0x0f,0xaf,0xca,                      /* imul r9, r10 */
+    0x49,0x83,0xf8,0x10,                      /* cmp r8, 16 */
+    0x72,0x77,                                /* jb lt16 */
+    0x66,0x49,0x0f,0x6e,0xc1,                 /* movq xmm0, r9 */
+    0x66,0x0f,0x6c,0xc0,                      /* punpcklqdq xmm0, xmm0 */
+    0x49,0x83,0xf8,0x20,                      /* cmp r8, 32 */
+    0x76,0x5c,                                /* jbe sz16_32 */
+    0x49,0x83,0xf8,0x40,                      /* cmp r8, 64 */
+    0x76,0x3e,                                /* jbe sz33_64 */
+    /* loop64: */
+    0xf3,0x0f,0x7f,0x01,                      /* movdqu [rcx], xmm0 */
+    0xf3,0x0f,0x7f,0x41,0x10,                 /* movdqu [rcx + 16], xmm0 */
+    0xf3,0x0f,0x7f,0x41,0x20,                 /* movdqu [rcx + 32], xmm0 */
+    0xf3,0x0f,0x7f,0x41,0x30,                 /* movdqu [rcx + 48], xmm0 */
+    0x48,0x83,0xc1,0x40,                      /* add rcx, 64 */
+    0x49,0x83,0xe8,0x40,                      /* sub r8, 64 */
+    0x49,0x83,0xf8,0x40,                      /* cmp r8, 64 */
+    0x77,0xdf,                                /* ja loop64 */
+    0xf3,0x42,0x0f,0x7f,0x44,0x01,0xc0,       /* movdqu [rcx + r8 - 64], xmm0 */
+    0xf3,0x42,0x0f,0x7f,0x44,0x01,0xd0,       /* movdqu [rcx + r8 - 48], xmm0 */
+    0xf3,0x42,0x0f,0x7f,0x44,0x01,0xe0,       /* movdqu [rcx + r8 - 32], xmm0 */
+    0xf3,0x42,0x0f,0x7f,0x44,0x01,0xf0,       /* movdqu [rcx + r8 - 16], xmm0 */
+    0xc3,                                     /* ret */
+    /* sz33_64: */
+    0xf3,0x0f,0x7f,0x01,                      /* movdqu [rcx], xmm0 */
+    0xf3,0x0f,0x7f,0x41,0x10,                 /* movdqu [rcx + 16], xmm0 */
+    0xf3,0x42,0x0f,0x7f,0x44,0x01,0xe0,       /* movdqu [rcx + r8 - 32], xmm0 */
+    0xf3,0x42,0x0f,0x7f,0x44,0x01,0xf0,       /* movdqu [rcx + r8 - 16], xmm0 */
+    0xc3,                                     /* ret */
+    /* sz16_32: */
+    0xf3,0x0f,0x7f,0x01,                      /* movdqu [rcx], xmm0 */
+    0xf3,0x42,0x0f,0x7f,0x44,0x01,0xf0,       /* movdqu [rcx + r8 - 16], xmm0 */
+    0xc3,                                     /* ret */
+    /* lt16: */
+    0x41,0x83,0xf8,0x08,                      /* cmp r8d, 8 */
+    0x72,0x09,                                /* jb lt8 */
+    0x4c,0x89,0x09,                           /* mov [rcx], r9 */
+    0x4e,0x89,0x4c,0x01,0xf8,                 /* mov [rcx + r8 - 8], r9 */
+    0xc3,                                     /* ret */
+    /* lt8: */
+    0x41,0x83,0xf8,0x04,                      /* cmp r8d, 4 */
+    0x72,0x09,                                /* jb lt4 */
+    0x44,0x89,0x09,                           /* mov [rcx], r9d */
+    0x46,0x89,0x4c,0x01,0xfc,                 /* mov [rcx + r8 - 4], r9d */
+    0xc3,                                     /* ret */
+    /* lt4: */
+    0x41,0x83,0xf8,0x02,                      /* cmp r8d, 2 */
+    0x72,0x0b,                                /* jb lt2 */
+    0x66,0x44,0x89,0x09,                      /* mov [rcx], r9w */
+    0x66,0x46,0x89,0x4c,0x01,0xfe,            /* mov [rcx + r8 - 2], r9w */
+    0xc3,                                     /* ret */
+    /* lt2: */
+    0x44,0x88,0x09,                           /* mov [rcx], r9b */
+    /* done: */
+    0xc3,                                     /* ret */
+    /* slow: */
+    0xff,0x25,0x00,0x00,0x00,0x00,            /* jmp qword ptr [rip] */
+    0,0,0,0,0,0,0,0,                          /* MEMSET_SLOW_SLOT (+0xe1) */
+};
+#define MEMSET_SLOW_SLOT 0xe1
+
 /* Byte counts checked against an assembler listing (clang -c, llvm-objdump). */
 C_ASSERT( sizeof(cs_enter_x64) == 0x44 && CS_ENTER_SLOT + 8 == sizeof(cs_enter_x64) );
 C_ASSERT( sizeof(cs_leave_x64) == 0x4a && CS_LEAVE_SLOW_SLOT + 8 == sizeof(cs_leave_x64) );
@@ -334,13 +542,22 @@ C_ASSERT( offsetof(struct ios_qpc_x64_state, ready) == 0 );
 C_ASSERT( offsetof(struct ios_qpc_x64_state, tsc_shift) == 4 );
 C_ASSERT( offsetof(struct ios_qpc_x64_state, offset) == 8 );
 C_ASSERT( offsetof(struct ios_qpc_x64_state, last_sync) == 16 );
-C_ASSERT( sizeof(qpc_x64) == 0xc0 && QPC_SLOW_SLOT + 8 == sizeof(qpc_x64) && sizeof(qpc_x64) <= 0x100 );
+C_ASSERT( offsetof(struct ios_qpc_x64_state, freq) == 24 );
+C_ASSERT( offsetof(struct ios_qpc_x64_state, mul) == 32 );
+C_ASSERT( offsetof(struct ios_qpc_x64_state, post_shift) == 40 );
+C_ASSERT( sizeof(qpc_x64) == 0xa8 && QPC_SLOW_SLOT + 8 == sizeof(qpc_x64) && sizeof(qpc_x64) <= 0x100 );
 C_ASSERT( sizeof(srw_acq_excl_x64) == 0x20 && SRW_ACQ_SLOW_SLOT + 8 == sizeof(srw_acq_excl_x64) && sizeof(srw_acq_excl_x64) <= 0x80 );
 C_ASSERT( sizeof(srw_rel_excl_x64) == 0x20 && SRW_REL_SLOW_SLOT + 8 == sizeof(srw_rel_excl_x64) && sizeof(srw_rel_excl_x64) <= 0x80 );
 C_ASSERT( sizeof(srw_try_excl_x64) == 0x26 && sizeof(srw_try_excl_x64) <= 0x80 );
 C_ASSERT( sizeof(srw_acq_shared_x64) == 0x38 && SRW_ACQ_SH_SLOW_SLOT + 8 == sizeof(srw_acq_shared_x64) && sizeof(srw_acq_shared_x64) <= 0x80 );
 C_ASSERT( sizeof(srw_rel_shared_x64) == 0x40 && SRW_REL_SH_SLOW_SLOT + 8 == sizeof(srw_rel_shared_x64) && sizeof(srw_rel_shared_x64) <= 0x80 );
 C_ASSERT( sizeof(srw_try_shared_x64) == 0x40 && SRW_TRY_SH_SLOW_SLOT + 8 == sizeof(srw_try_shared_x64) && sizeof(srw_try_shared_x64) <= 0x80 );
+C_ASSERT( sizeof(tls_set_x64) == 0x24 && TLS_SET_SLOT + 8 == sizeof(tls_set_x64) && sizeof(tls_set_x64) <= 0x80 );
+C_ASSERT( sizeof(round_truncf_x64) == 7 && sizeof(round_floorf_x64) == 7 && sizeof(round_ceilf_x64) == 7 );
+C_ASSERT( sizeof(round_trunc_x64) == 7 && sizeof(round_floor_x64) == 7 && sizeof(round_ceil_x64) == 7 );
+C_ASSERT( sizeof(finite_x64) == 0x1a && sizeof(finite_x64) <= 0x80 );
+C_ASSERT( sizeof(memcopy_x64) == 0x164 && MEMCOPY_SLOW_SLOT + 8 == sizeof(memcopy_x64) && sizeof(memcopy_x64) <= 0x180 );
+C_ASSERT( sizeof(memset_x64) == 0xe9 && MEMSET_SLOW_SLOT + 8 == sizeof(memset_x64) && sizeof(memset_x64) <= 0x180 );
 
 /* Read once at startup. Unset means `dflt`; "1" on, anything else off. */
 static BOOL flag( const WCHAR *name, BOOL dflt )
@@ -505,9 +722,12 @@ static void madeira_x64_fastpath_install(void)
      * x64 JIT code instead of a round trip into native ntdll; contention still goes to Wine's
      * code. 0: restore the ARM64EC round trip. Read when a 64-bit program starts. */
     BOOL cs = flag( L"MADEIRA_CS_X64", TRUE );
-    /* x64 fast path for TlsGetValue (kernelbase). Default on. 1 (or unset): a TLS
-     * index below 64 is read in the x64 JIT code, without a round trip into native code. 0: restore the ARM64EC round trip. Read when a 64-bit program starts. */
+    /* x64 fast path for TlsGetValue / TlsSetValue (kernelbase). Default on. 1 (or unset): a TLS
+     * index below 64 is read/written in the x64 JIT code, without a round trip into native code. 0: restore the ARM64EC round trip. Read when a 64-bit program starts. */
     BOOL tls = flag( L"MADEIRA_TLS_X64", TRUE );
+    /* x64 fast path for hot ucrtbase leaf exports (memcpy/memmove/memset <=1024B, _finite,
+     * truncf/floorf/ceilf/trunc/floor/ceil). Default on. 0: restore ARM64EC round trips. */
+    BOOL crt = flag( L"MADEIRA_CRT_X64", TRUE );
     /* x64 fast path for GetCurrentThreadId (kernel32 and kernelbase). Default on.
      * 0: restore the ARM64EC round trip. Read when a 64-bit program starts. */
     BOOL tid = flag( L"MADEIRA_TID_X64", TRUE );
@@ -521,16 +741,20 @@ static void madeira_x64_fastpath_install(void)
     BOOL srw_req = flag( L"MADEIRA_SRW_X64", TRUE );
     BOOL sync_lean = flag( L"MADEIRA_SYNC_LEAN", TRUE );
     BOOL srw = sync_lean && srw_req;
-    BYTE *enter_ffs = NULL, *leave_ffs = NULL, *try_ffs = NULL, *unwait_ffs = NULL, *tls_ffs = NULL;
+    BYTE *enter_ffs = NULL, *leave_ffs = NULL, *try_ffs = NULL, *unwait_ffs = NULL, *tls_ffs = NULL, *tls_set_ffs = NULL;
     BYTE *qpc_ffs = NULL, *srw_acq_ffs = NULL, *srw_rel_ffs = NULL, *srw_try_ffs = NULL;
     BYTE *srw_acq_sh_ffs = NULL, *srw_rel_sh_ffs = NULL, *srw_try_sh_ffs = NULL;
-    void *enter_ec = NULL, *leave_ec = NULL, *try_ec = NULL, *unwait_ec = NULL, *tls_ec = NULL;
+    BYTE *memcpy_ffs = NULL, *memmove_ffs = NULL, *memset_ffs = NULL, *finite_ffs = NULL;
+    BYTE *truncf_ffs = NULL, *floorf_ffs = NULL, *ceilf_ffs = NULL;
+    BYTE *trunc_ffs = NULL, *floor_ffs = NULL, *ceil_ffs = NULL;
+    void *enter_ec = NULL, *leave_ec = NULL, *try_ec = NULL, *unwait_ec = NULL, *tls_ec = NULL, *tls_set_ec = NULL;
     void *qpc_ec = NULL, *srw_acq_ec = NULL, *srw_rel_ec = NULL, *srw_try_ec = NULL;
     void *srw_acq_sh_ec = NULL, *srw_rel_sh_ec = NULL, *srw_try_sh_ec = NULL;
+    void *memcpy_ec = NULL, *memmove_ec = NULL, *memset_ec = NULL, *unused_crt_ec = NULL;
     BYTE *page = NULL;
     SIZE_T size = 0x1000;
     ULONG old;
-    HMODULE ntdll = NULL, kernelbase = NULL, kernel32 = NULL;
+    HMODULE ntdll = NULL, kernelbase = NULL, kernel32 = NULL, ucrtbase = NULL;
     UNICODE_STRING us;
 
     if (srw_req && !sync_lean)
@@ -557,7 +781,7 @@ static void madeira_x64_fastpath_install(void)
              kbase_ffs, kbase_ok ? "patched" : "skipped" );
     }
 
-    if (!cs && !tls && !qpc && !srw) return;
+    if (!cs && !tls && !qpc && !srw && !crt) return;
 
     RtlInitUnicodeString( &us, L"ntdll.dll" );
     LdrGetDllHandle( NULL, 0, &us, &ntdll );
@@ -583,6 +807,33 @@ static void madeira_x64_fastpath_install(void)
         {
             ERR( "[tls-x64] v1 not installed: kernelbase=%p\n", kernelbase );
             tls = FALSE;
+        }
+        else
+        {
+            tls_set_ffs = x64_fp_find_ffs( kernelbase, "TlsSetValue", &tls_set_ec );
+        }
+    }
+    if (crt)
+    {
+        RtlInitUnicodeString( &us, L"ucrtbase.dll" );
+        LdrGetDllHandle( NULL, 0, &us, &ucrtbase );
+        if (!ucrtbase)
+        {
+            ERR( "[crt-x64] v1 skipped: ucrtbase.dll not loaded\n" );
+            crt = FALSE;
+        }
+        else
+        {
+            memcpy_ffs  = x64_fp_find_ffs( ucrtbase, "memcpy", &memcpy_ec );
+            memmove_ffs = x64_fp_find_ffs( ucrtbase, "memmove", &memmove_ec );
+            memset_ffs  = x64_fp_find_ffs( ucrtbase, "memset", &memset_ec );
+            finite_ffs  = x64_fp_find_ffs( ucrtbase, "_finite", &unused_crt_ec );
+            truncf_ffs  = x64_fp_find_ffs( ucrtbase, "truncf", &unused_crt_ec );
+            floorf_ffs  = x64_fp_find_ffs( ucrtbase, "floorf", &unused_crt_ec );
+            ceilf_ffs   = x64_fp_find_ffs( ucrtbase, "ceilf", &unused_crt_ec );
+            trunc_ffs   = x64_fp_find_ffs( ucrtbase, "trunc", &unused_crt_ec );
+            floor_ffs   = x64_fp_find_ffs( ucrtbase, "floor", &unused_crt_ec );
+            ceil_ffs    = x64_fp_find_ffs( ucrtbase, "ceil", &unused_crt_ec );
         }
     }
     if (qpc)
@@ -610,7 +861,7 @@ static void madeira_x64_fastpath_install(void)
             srw = FALSE;
         }
     }
-    if (!cs && !tls && !qpc && !srw) return;
+    if (!cs && !tls && !qpc && !srw && !crt) return;
 
     if (NtAllocateVirtualMemory( GetCurrentProcess(), (void **)&page, 0, &size,
                                  MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
@@ -641,6 +892,30 @@ static void madeira_x64_fastpath_install(void)
     x64_fp_fill_slot( page + 0x500, SRW_REL_SH_SLOW_SLOT, srw_rel_sh_ec );
     memcpy( page + 0x580, srw_try_shared_x64, sizeof(srw_try_shared_x64) );
     x64_fp_fill_slot( page + 0x580, SRW_TRY_SH_SLOW_SLOT, srw_try_sh_ec );
+    if (tls_set_ffs)
+    {
+        memcpy( page + 0x600, tls_set_x64, sizeof(tls_set_x64) );
+        x64_fp_fill_slot( page + 0x600, TLS_SET_SLOT, tls_set_ec );
+    }
+    if (crt)
+    {
+        if (finite_ffs) memcpy( page + 0x680, finite_x64, sizeof(finite_x64) );
+        if (memcpy_ffs)
+        {
+            memcpy( page + 0x700, memcopy_x64, sizeof(memcopy_x64) );
+            x64_fp_fill_slot( page + 0x700, MEMCOPY_SLOW_SLOT, memcpy_ec );
+        }
+        if (memmove_ffs)
+        {
+            memcpy( page + 0x880, memcopy_x64, sizeof(memcopy_x64) );
+            x64_fp_fill_slot( page + 0x880, MEMCOPY_SLOW_SLOT, memmove_ec );
+        }
+        if (memset_ffs)
+        {
+            memcpy( page + 0xa00, memset_x64, sizeof(memset_x64) );
+            x64_fp_fill_slot( page + 0xa00, MEMSET_SLOW_SLOT, memset_ec );
+        }
+    }
     NtProtectVirtualMemory( GetCurrentProcess(), (void **)&page, &size, PAGE_EXECUTE_READ, &old );
     NtFlushInstructionCache( GetCurrentProcess(), page, size );
 
@@ -659,9 +934,31 @@ static void madeira_x64_fastpath_install(void)
     {
         BOOL ok = x64_fp_redirect( tls_ffs, page + 0x180 );
         void *k32_thunk_target = x64_fp_k32_thunk_target( "TlsGetValue" );
-        ERR( "[tls-x64] v1 %s TlsGetValue=%p->%p (ec %p); kernel32 thunk -> %p (%s)\n",
+        BOOL set_ok = tls_set_ffs ? x64_fp_redirect( tls_set_ffs, page + 0x600 ) : FALSE;
+        void *k32_set_target = x64_fp_k32_thunk_target( "TlsSetValue" );
+        ERR( "[tls-x64] v1 %s TlsGetValue=%p->%p (ec %p, k32 %p %s) TlsSetValue=%p->%p (%s, k32 %p %s)\n",
              ok ? "installed" : "FAILED", tls_ffs, page + 0x180, tls_ec, k32_thunk_target,
-             k32_thunk_target == tls_ffs ? "covered" : "NOT covered: kernel32 callers keep the EC round trip" );
+             k32_thunk_target == tls_ffs ? "covered" : "NOT covered",
+             tls_set_ffs, page + 0x600, set_ok ? "patched" : "skipped", k32_set_target,
+             (tls_set_ffs && k32_set_target == tls_set_ffs) ? "covered" : "NOT covered" );
+    }
+    if (crt)
+    {
+        BOOL mc_ok = memcpy_ffs ? x64_fp_redirect( memcpy_ffs, page + 0x700 ) : FALSE;
+        BOOL mm_ok = memmove_ffs ? x64_fp_redirect( memmove_ffs, page + 0x880 ) : FALSE;
+        BOOL ms_ok = memset_ffs ? x64_fp_redirect( memset_ffs, page + 0xa00 ) : FALSE;
+        BOOL fn_ok = finite_ffs ? x64_fp_redirect( finite_ffs, page + 0x680 ) : FALSE;
+        BOOL tf_ok = truncf_ffs ? x64_fp_write_inline( truncf_ffs, round_truncf_x64, sizeof(round_truncf_x64) ) : FALSE;
+        BOOL ff_ok = floorf_ffs ? x64_fp_write_inline( floorf_ffs, round_floorf_x64, sizeof(round_floorf_x64) ) : FALSE;
+        BOOL cf_ok = ceilf_ffs  ? x64_fp_write_inline( ceilf_ffs,  round_ceilf_x64,  sizeof(round_ceilf_x64) ) : FALSE;
+        BOOL td_ok = trunc_ffs  ? x64_fp_write_inline( trunc_ffs,  round_trunc_x64,  sizeof(round_trunc_x64) ) : FALSE;
+        BOOL fd_ok = floor_ffs  ? x64_fp_write_inline( floor_ffs,  round_floor_x64,  sizeof(round_floor_x64) ) : FALSE;
+        BOOL cd_ok = ceil_ffs   ? x64_fp_write_inline( ceil_ffs,   round_ceil_x64,   sizeof(round_ceil_x64) ) : FALSE;
+        ERR( "[crt-x64] v1 installed ucrtbase=%p memcpy=%s memmove=%s memset=%s _finite=%s "
+             "round(tf/ff/cf/t/f/c)=%d/%d/%d/%d/%d/%d\n",
+             ucrtbase,
+             mc_ok ? "ok" : "skip", mm_ok ? "ok" : "skip", ms_ok ? "ok" : "skip", fn_ok ? "ok" : "skip",
+             tf_ok ? 1 : 0, ff_ok ? 1 : 0, cf_ok ? 1 : 0, td_ok ? 1 : 0, fd_ok ? 1 : 0, cd_ok ? 1 : 0 );
     }
     if (qpc)
     {
