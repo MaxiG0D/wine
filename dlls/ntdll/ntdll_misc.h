@@ -125,6 +125,17 @@ extern void heap_init_madeira_policy(void);
 extern void sync_init_madeira_lean(void);
 extern BOOL ios_qpc_hist_off;
 
+struct ios_qpc_x64_state
+{
+    volatile LONG ready;       /* 1 once cntfrq==24MHz, sync_lean on, and synced */
+    ULONG tsc_shift;           /* log2(cpuid 0x15 EBX/EAX), ~0U until probed in x64 */
+    volatile LONG64 offset;    /* qpc_offset in 100ns ticks */
+    volatile ULONGLONG last_sync; /* cntvct_el0 at last NtQueryPerformanceCounter sync */
+};
+#if defined(__aarch64__) || defined(__arm64ec__)
+extern struct ios_qpc_x64_state ios_qpc_x64;
+#endif
+
 /* register context */
 
 #ifdef __i386__

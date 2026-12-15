@@ -395,6 +395,7 @@ LONGLONG WINAPI RtlGetSystemTimePrecise( void )
 static ULONGLONG qpc_freq, qpc_last_sync;
 static LONGLONG qpc_offset;
 static LONG qpc_disabled;
+struct ios_qpc_x64_state ios_qpc_x64 = { 0, ~0U, 0, 0 };
 
 static inline ULONGLONG qpc_read_cntvct(void)
 {
@@ -421,7 +422,12 @@ BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter
     {
         ULONGLONG f;
         __asm__ __volatile__( "mrs %0, cntfrq_el0" : "=r"(f) );
-        if (!f) { qpc_disabled = 1; goto slow; }
+        if (!f)
+        {
+            qpc_disabled = 1;
+            __atomic_store_n( &ios_qpc_x64.ready, 0, __ATOMIC_RELEASE );
+            goto slow;
+        }
         qpc_freq = f;
     }
     c = qpc_read_cntvct();
@@ -429,13 +435,41 @@ BOOL WINAPI DECLSPEC_HOTPATCH RtlQueryPerformanceCounter( LARGE_INTEGER *counter
     {
         LARGE_INTEGER sys;
         ULONGLONG c0 = qpc_read_cntvct(), c1;
+        ULONGLONG prev_last_sync = qpc_last_sync;
         LONGLONG off;
+        static LONG qpc_x64_diag_bits;
         NtQueryPerformanceCounter( &sys, NULL );
         c1 = qpc_read_cntvct();
         off = sys.QuadPart - (LONGLONG)qpc_to_ticks( c0 + (c1 - c0) / 2 );
         if (!qpc_last_sync || off > qpc_offset + TICKSPERSEC / 1000) qpc_offset = off;
         qpc_last_sync = c1;
         c = c1;
+        __atomic_store_n( &ios_qpc_x64.offset, qpc_offset, __ATOMIC_RELAXED );
+        __atomic_store_n( &ios_qpc_x64.last_sync, qpc_last_sync, __ATOMIC_RELEASE );
+        if (qpc_freq == 24000000 && ios_qpc_hist_off && !qpc_disabled)
+        {
+            LONG r = __atomic_load_n( &ios_qpc_x64.ready, __ATOMIC_RELAXED );
+            if (r == 0)
+            {
+                __atomic_store_n( &ios_qpc_x64.ready, 1, __ATOMIC_RELEASE );
+                r = 1;
+            }
+            if (r < 0 && !(__atomic_fetch_or( &qpc_x64_diag_bits, 2, __ATOMIC_RELAXED ) & 2))
+                ERR( "[qpc-x64] probe failed (sticky disabled): ready=%ld tsc_shift=%lu\n",
+                     (long)r, (unsigned long)__atomic_load_n( &ios_qpc_x64.tsc_shift, __ATOMIC_RELAXED ) );
+            else if (r == 1 && prev_last_sync &&
+                     !(__atomic_fetch_or( &qpc_x64_diag_bits, 1, __ATOMIC_RELAXED ) & 1))
+                ERR( "[qpc-x64] resync: ready=%ld tsc_shift=%lu last_sync=%llu\n",
+                     (long)r, (unsigned long)__atomic_load_n( &ios_qpc_x64.tsc_shift, __ATOMIC_RELAXED ),
+                     (unsigned long long)qpc_last_sync );
+        }
+    }
+    else if (qpc_freq == 24000000 && ios_qpc_hist_off && !qpc_disabled &&
+             __atomic_load_n( &ios_qpc_x64.ready, __ATOMIC_RELAXED ) == 0)
+    {
+        __atomic_store_n( &ios_qpc_x64.offset, qpc_offset, __ATOMIC_RELAXED );
+        __atomic_store_n( &ios_qpc_x64.last_sync, qpc_last_sync, __ATOMIC_RELEASE );
+        __atomic_store_n( &ios_qpc_x64.ready, 1, __ATOMIC_RELEASE );
     }
     counter->QuadPart = (LONGLONG)qpc_to_ticks( c ) + qpc_offset;
     if (!ios_qpc_hist_off)

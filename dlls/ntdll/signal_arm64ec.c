@@ -486,11 +486,53 @@ void *__attribute__((naked)) xlate_ios_jit_rev( void *ptr )
 
 void *arm64ec_redirect_ptr( HMODULE module, void *ptr, const IMAGE_ARM64EC_METADATA *metadata )
 {
-    const IMAGE_ARM64EC_REDIRECTION_ENTRY *map = get_rva( module, metadata->RedirectionMetadata );
-    int min = 0, max = metadata->RedirectionMetadataCount - 1;
-    ULONG_PTR rva = (ULONG_PTR)ptr - (ULONG_PTR)module;
+    const IMAGE_NT_HEADERS *nt;
+    const IMAGE_ARM64EC_REDIRECTION_ENTRY *map;
+    int min, max;
+    ULONG_PTR rva;
 
     if (!ptr) return NULL;
+
+    /* If a forwarded export landed in a different DLL (e.g. kernel32 -> ntdll
+     * or kernelbase), `module` and `metadata` still describe the forwarder.
+     * Re-resolve to the owning module first so its RedirectionMetadata table is
+     * checked before any .hexpthk byte pattern (which x64 fastpath hooks may
+     * have overwritten with `ff 25 -> x64 stub`). */
+    nt = module ? RtlImageNtHeader( module ) : NULL;
+    if (!nt || (ULONG_PTR)ptr < (ULONG_PTR)module ||
+        (ULONG_PTR)ptr >= (ULONG_PTR)module + nt->OptionalHeader.SizeOfImage)
+    {
+        PEB *peb = RtlGetCurrentPeb();
+        PEB_LDR_DATA *ldr = peb ? peb->LdrData : NULL;
+        if (ldr && ldr->InLoadOrderModuleList.Flink)
+        {
+            LIST_ENTRY *list = &ldr->InLoadOrderModuleList;
+            LIST_ENTRY *entry;
+            for (entry = list->Flink; entry && entry != list; entry = entry->Flink)
+            {
+                LDR_DATA_TABLE_ENTRY *mod_entry =
+                    CONTAINING_RECORD( entry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
+                if (!mod_entry->DllBase) continue;
+                if ((char *)ptr >= (char *)mod_entry->DllBase &&
+                    (char *)ptr < (char *)mod_entry->DllBase + mod_entry->SizeOfImage)
+                {
+                    const IMAGE_ARM64EC_METADATA *owner_meta =
+                        arm64ec_get_module_metadata( mod_entry->DllBase );
+                    if (!owner_meta) return xlate_ios_jit( ptr );
+                    module = mod_entry->DllBase;
+                    metadata = owner_meta;
+                    nt = RtlImageNtHeader( module );
+                    break;
+                }
+            }
+        }
+    }
+
+    map = get_rva( module, metadata->RedirectionMetadata );
+    min = 0;
+    max = metadata->RedirectionMetadataCount - 1;
+    rva = (ULONG_PTR)ptr - (ULONG_PTR)module;
+
     while (min <= max)
     {
         int pos = (min + max) / 2;
@@ -503,7 +545,6 @@ void *arm64ec_redirect_ptr( HMODULE module, void *ptr, const IMAGE_ARM64EC_METAD
              * poison pool pointer landed in kernelbase's IAT — the
              * steamerrorreporter64 2000-fault storm. Out-of-image → treat as
              * no-entry and let the thunk-decode / runtime check_call resolve. */
-            const IMAGE_NT_HEADERS *nt = RtlImageNtHeader( module );
             if (!nt || map[pos].Destination < nt->OptionalHeader.SizeOfImage)
                 return xlate_ios_jit( get_rva( module, map[pos].Destination ) );
             break;

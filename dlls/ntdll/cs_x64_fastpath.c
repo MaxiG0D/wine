@@ -145,12 +145,202 @@ static const BYTE tid_get_x64[] =
     0xc3,                                     /* ret */
 };
 
+/* RtlQueryPerformanceCounter, rcx = LARGE_INTEGER *counter.
+ * Reads rdtscp >> tsc_shift (calibrated once from CPUID 0x15) on 24 MHz Apple Silicon
+ * when ios_qpc_x64.ready == 1 and <1s since last sync; otherwise tail-calls qpc_slow_slot. */
+static const BYTE qpc_x64[] =
+{
+    0x49,0x89,0xc8,                           /* mov r8, rcx */
+    0x4c,0x8b,0x15,0xa6,0x00,0x00,0x00,       /* mov r10, qword ptr [rip + 0xa6] */
+    0x41,0x83,0x3a,0x01,                      /* cmp dword ptr [r10], 1 */
+    0x0f,0x85,0x8c,0x00,0x00,0x00,            /* jne slow */
+    0x45,0x8b,0x4a,0x04,                      /* mov r9d, dword ptr [r10 + 4] */
+    0x41,0x83,0xf9,0x40,                      /* cmp r9d, 0x40 */
+    0x73,0x4d,                                /* jae probe */
+    0x0f,0x01,0xf9,                           /* have_shift: rdtscp */
+    0x89,0xc0,                                /* mov eax, eax */
+    0x48,0xc1,0xe2,0x20,                      /* shl rdx, 32 */
+    0x48,0x09,0xd0,                           /* or rax, rdx */
+    0x44,0x89,0xc9,                           /* mov ecx, r9d */
+    0x48,0xd3,0xe8,                           /* shr rax, cl */
+    0x49,0x89,0xc3,                           /* mov r11, rax */
+    0x4d,0x2b,0x5a,0x10,                      /* sub r11, qword ptr [r10 + 16] */
+    0x49,0x81,0xfb,0x00,0x36,0x6e,0x01,       /* cmp r11, 24000000 */
+    0x73,0x60,                                /* jae slow */
+    0x48,0x89,0xc2,                           /* mov rdx, rax */
+    0x48,0xc1,0xea,0x3d,                      /* shr rdx, 61 */
+    0x75,0x57,                                /* jne slow */
+    0x48,0x8d,0x04,0x80,                      /* lea rax, [rax + 4*rax] */
+    0x48,0xba,0xab,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa, /* movabs rdx, 0xaaaaaaaaaaaaaaab */
+    0x48,0xf7,0xe2,                           /* mul rdx */
+    0x48,0xc1,0xea,0x03,                      /* shr rdx, 3 */
+    0x49,0x03,0x52,0x08,                      /* add rdx, qword ptr [r10 + 8] */
+    0x49,0x89,0x10,                           /* mov qword ptr [r8], rdx */
+    0xb8,0x01,0x00,0x00,0x00,                 /* mov eax, 1 */
+    0xc3,                                     /* ret */
+    0x53,                                     /* probe: push rbx */
+    0xb8,0x15,0x00,0x00,0x00,                 /* mov eax, 0x15 */
+    0x31,0xc9,                                /* xor ecx, ecx */
+    0x0f,0xa2,                                /* cpuid */
+    0x83,0xf8,0x01,                           /* cmp eax, 1 */
+    0x75,0x1e,                                /* jne probe_fail */
+    0x81,0xf9,0x00,0x36,0x6e,0x01,            /* cmp ecx, 24000000 */
+    0x75,0x16,                                /* jne probe_fail */
+    0x85,0xdb,                                /* test ebx, ebx */
+    0x74,0x12,                                /* je probe_fail */
+    0x8d,0x53,0xff,                           /* lea edx, [rbx - 1] */
+    0x85,0xd3,                                /* test ebx, edx */
+    0x75,0x0b,                                /* jne probe_fail */
+    0x44,0x0f,0xbc,0xcb,                      /* bsf r9d, ebx */
+    0x5b,                                     /* pop rbx */
+    0x45,0x89,0x4a,0x04,                      /* mov dword ptr [r10 + 4], r9d */
+    0xeb,0x86,                                /* jmp have_shift */
+    0x5b,                                     /* probe_fail: pop rbx */
+    0x41,0xc7,0x02,0xff,0xff,0xff,0xff,       /* mov dword ptr [r10], -1 */
+    0x4c,0x89,0xc1,                           /* slow: mov rcx, r8 */
+    0xff,0x25,0x0f,0x00,0x00,0x00,            /* jmp qword ptr [rip + 0xf] */
+    0x90,0x90,0x90,0x90,0x90,0x90,0x90,       /* nop padding */
+    0,0,0,0,0,0,0,0,                          /* QPC_STATE_SLOT (+0xb0) */
+    0,0,0,0,0,0,0,0,                          /* QPC_SLOW_SLOT  (+0xb8) */
+};
+#define QPC_STATE_SLOT 0xb0
+#define QPC_SLOW_SLOT  0xb8
+
+/* RtlAcquireSRWLockExclusive, rcx = RTL_SRWLOCK *lock.
+ * Fast path: 0 -> {exclusive_waiters=1, owners=1, shared_waiters=0} (0x00010001). */
+static const BYTE srw_acq_excl_x64[] =
+{
+    0x31,0xc0,                                /* xor eax, eax */
+    0xba,0x01,0x00,0x01,0x00,                 /* mov edx, 0x00010001 */
+    0xf0,0x48,0x0f,0xb1,0x11,                 /* lock cmpxchg qword ptr [rcx], rdx */
+    0x75,0x01,                                /* jne slow */
+    0xc3,                                     /* ret */
+    0xff,0x25,0x03,0x00,0x00,0x00,            /* slow: jmp qword ptr [rip + 3] */
+    0x90,0x90,0x90,                           /* nop padding */
+    0,0,0,0,0,0,0,0,                          /* SRW_ACQ_SLOW_SLOT (+0x18) */
+};
+#define SRW_ACQ_SLOW_SLOT 0x18
+
+/* RtlReleaseSRWLockExclusive, rcx = RTL_SRWLOCK *lock.
+ * Fast path: {exclusive_waiters=1, owners=1, shared_waiters=0} (0x00010001) -> 0. */
+static const BYTE srw_rel_excl_x64[] =
+{
+    0xb8,0x01,0x00,0x01,0x00,                 /* mov eax, 0x00010001 */
+    0x31,0xd2,                                /* xor edx, edx */
+    0xf0,0x48,0x0f,0xb1,0x11,                 /* lock cmpxchg qword ptr [rcx], rdx */
+    0x75,0x01,                                /* jne slow */
+    0xc3,                                     /* ret */
+    0xff,0x25,0x03,0x00,0x00,0x00,            /* slow: jmp qword ptr [rip + 3] */
+    0x90,0x90,0x90,                           /* nop padding */
+    0,0,0,0,0,0,0,0,                          /* SRW_REL_SLOW_SLOT (+0x18) */
+};
+#define SRW_REL_SLOW_SLOT 0x18
+
+/* RtlTryAcquireSRWLockExclusive, rcx = RTL_SRWLOCK *lock.
+ * Full inline CAS loop matching sync.c; preserves shared_waiters (bits 32..63) via 64-bit r8. */
+static const BYTE srw_try_excl_x64[] =
+{
+    0x41,0xb8,0x01,0x00,0x01,0x00,            /* mov r8d, 0x00010001 */
+    0x48,0x8b,0x01,                           /* mov rax, qword ptr [rcx] */
+    0xa9,0x00,0x00,0xff,0xff,                 /* loop: test eax, 0xffff0000 */
+    0x75,0x13,                                /* jne busy */
+    0x48,0x89,0xc2,                           /* mov rdx, rax */
+    0x4c,0x09,0xc2,                           /* or rdx, r8 */
+    0xf0,0x48,0x0f,0xb1,0x11,                 /* lock cmpxchg qword ptr [rcx], rdx */
+    0x75,0xec,                                /* jne loop */
+    0xb8,0x01,0x00,0x00,0x00,                 /* mov eax, 1 */
+    0xc3,                                     /* ret */
+    0x31,0xc0,                                /* busy: xor eax, eax */
+    0xc3,                                     /* ret */
+};
+
+/* RtlAcquireSRWLockShared, rcx = RTL_SRWLOCK *lock.
+ * Fast path: exclusive_waiters == 0 && owners < 0xffff -> owners++. Preserves shared_waiters. */
+static const BYTE srw_acq_shared_x64[] =
+{
+    0x48,0x8b,0x01,                           /* mov rax, qword ptr [rcx] */
+    0x66,0x85,0xc0,                           /* loop: test ax, ax */
+    0x75,0x1c,                                /* jnz slow */
+    0x89,0xc2,                                /* mov edx, eax */
+    0x81,0xc2,0x00,0x00,0x01,0x00,            /* add edx, 0x00010000 */
+    0x72,0x12,                                /* jc slow (owners == 0xffff guard) */
+    0x48,0x89,0xc2,                           /* mov rdx, rax */
+    0x48,0x81,0xc2,0x00,0x00,0x01,0x00,       /* add rdx, 0x00010000 */
+    0xf0,0x48,0x0f,0xb1,0x11,                 /* lock cmpxchg qword ptr [rcx], rdx */
+    0x75,0xe0,                                /* jne loop */
+    0xc3,                                     /* ret */
+    0xff,0x25,0x06,0x00,0x00,0x00,            /* slow: jmp qword ptr [rip + 6] */
+    0x90,0x90,0x90,0x90,0x90,0x90,            /* nop padding */
+    0,0,0,0,0,0,0,0,                          /* SRW_ACQ_SH_SLOW_SLOT (+0x30) */
+};
+#define SRW_ACQ_SH_SLOW_SLOT 0x30
+
+/* RtlReleaseSRWLockShared, rcx = RTL_SRWLOCK *lock.
+ * Fast path: !exclusive_held && owners >= 1 && !(owners == 1 && exclusive_waiters != 0) -> owners--. */
+static const BYTE srw_rel_shared_x64[] =
+{
+    0x48,0x8b,0x01,                           /* mov rax, qword ptr [rcx] */
+    0xa8,0x01,                                /* loop: test al, 1 */
+    0x75,0x25,                                /* jnz slow (held exclusive -> ERR) */
+    0xa9,0x00,0x00,0xff,0xff,                 /* test eax, 0xffff0000 */
+    0x74,0x1e,                                /* jz slow (owners == 0 -> ERR) */
+    0x66,0x85,0xc0,                           /* test ax, ax */
+    0x74,0x07,                                /* jz cas (no exclusive waiters) */
+    0x3d,0x00,0x00,0x02,0x00,                 /* cmp eax, 0x00020000 */
+    0x72,0x12,                                /* jb slow (owners == 1 && excl waiters -> wake) */
+    0x48,0x89,0xc2,                           /* cas: mov rdx, rax */
+    0x48,0x81,0xea,0x00,0x00,0x01,0x00,       /* sub rdx, 0x00010000 */
+    0xf0,0x48,0x0f,0xb1,0x11,                 /* lock cmpxchg qword ptr [rcx], rdx */
+    0x75,0xd8,                                /* jne loop */
+    0xc3,                                     /* ret */
+    0xff,0x25,0x06,0x00,0x00,0x00,            /* slow: jmp qword ptr [rip + 6] */
+    0x90,0x90,0x90,0x90,0x90,0x90,            /* nop padding */
+    0,0,0,0,0,0,0,0,                          /* SRW_REL_SH_SLOW_SLOT (+0x38) */
+};
+#define SRW_REL_SH_SLOW_SLOT 0x38
+
+/* RtlTryAcquireSRWLockShared, rcx = RTL_SRWLOCK *lock.
+ * Inline CAS loop matching sync.c when exclusive_waiters == 0 && owners < 0xffff. */
+static const BYTE srw_try_shared_x64[] =
+{
+    0x48,0x8b,0x01,                           /* mov rax, qword ptr [rcx] */
+    0x66,0x85,0xc0,                           /* loop: test ax, ax */
+    0x75,0x21,                                /* jnz fail */
+    0x89,0xc2,                                /* mov edx, eax */
+    0x81,0xc2,0x00,0x00,0x01,0x00,            /* add edx, 0x00010000 */
+    0x72,0x1a,                                /* jc slow (owners == 0xffff guard) */
+    0x48,0x89,0xc2,                           /* mov rdx, rax */
+    0x48,0x81,0xc2,0x00,0x00,0x01,0x00,       /* add rdx, 0x00010000 */
+    0xf0,0x48,0x0f,0xb1,0x11,                 /* lock cmpxchg qword ptr [rcx], rdx */
+    0x75,0xe0,                                /* jne loop */
+    0xb8,0x01,0x00,0x00,0x00,                 /* mov eax, 1 */
+    0xc3,                                     /* ret */
+    0x31,0xc0,                                /* fail: xor eax, eax */
+    0xc3,                                     /* ret */
+    0xff,0x25,0x06,0x00,0x00,0x00,            /* slow: jmp qword ptr [rip + 6] */
+    0x90,0x90,0x90,0x90,0x90,0x90,            /* nop padding */
+    0,0,0,0,0,0,0,0,                          /* SRW_TRY_SH_SLOW_SLOT (+0x38) */
+};
+#define SRW_TRY_SH_SLOW_SLOT 0x38
+
 /* Byte counts checked against an assembler listing (clang -c, llvm-objdump). */
 C_ASSERT( sizeof(cs_enter_x64) == 0x44 && CS_ENTER_SLOT + 8 == sizeof(cs_enter_x64) );
 C_ASSERT( sizeof(cs_leave_x64) == 0x4a && CS_LEAVE_SLOW_SLOT + 8 == sizeof(cs_leave_x64) );
 C_ASSERT( sizeof(cs_tryenter_x64) == 0x3f );
 C_ASSERT( sizeof(tls_get_x64) == 0x2b && TLS_GET_SLOT + 8 == sizeof(tls_get_x64) );
 C_ASSERT( sizeof(tid_get_x64) == 9 && sizeof(tid_get_x64) <= X64_FFS_SIZE );
+C_ASSERT( sizeof(RTL_SRWLOCK) == 8 );
+C_ASSERT( offsetof(struct ios_qpc_x64_state, ready) == 0 );
+C_ASSERT( offsetof(struct ios_qpc_x64_state, tsc_shift) == 4 );
+C_ASSERT( offsetof(struct ios_qpc_x64_state, offset) == 8 );
+C_ASSERT( offsetof(struct ios_qpc_x64_state, last_sync) == 16 );
+C_ASSERT( sizeof(qpc_x64) == 0xc0 && QPC_SLOW_SLOT + 8 == sizeof(qpc_x64) && sizeof(qpc_x64) <= 0x100 );
+C_ASSERT( sizeof(srw_acq_excl_x64) == 0x20 && SRW_ACQ_SLOW_SLOT + 8 == sizeof(srw_acq_excl_x64) && sizeof(srw_acq_excl_x64) <= 0x80 );
+C_ASSERT( sizeof(srw_rel_excl_x64) == 0x20 && SRW_REL_SLOW_SLOT + 8 == sizeof(srw_rel_excl_x64) && sizeof(srw_rel_excl_x64) <= 0x80 );
+C_ASSERT( sizeof(srw_try_excl_x64) == 0x26 && sizeof(srw_try_excl_x64) <= 0x80 );
+C_ASSERT( sizeof(srw_acq_shared_x64) == 0x38 && SRW_ACQ_SH_SLOW_SLOT + 8 == sizeof(srw_acq_shared_x64) && sizeof(srw_acq_shared_x64) <= 0x80 );
+C_ASSERT( sizeof(srw_rel_shared_x64) == 0x40 && SRW_REL_SH_SLOW_SLOT + 8 == sizeof(srw_rel_shared_x64) && sizeof(srw_rel_shared_x64) <= 0x80 );
+C_ASSERT( sizeof(srw_try_shared_x64) == 0x40 && SRW_TRY_SH_SLOW_SLOT + 8 == sizeof(srw_try_shared_x64) && sizeof(srw_try_shared_x64) <= 0x80 );
 
 /* Read once at startup. Unset means `dflt`; "1" on, anything else off. */
 static BOOL flag( const WCHAR *name, BOOL dflt )
@@ -268,26 +458,83 @@ static void x64_fp_fill_slot( BYTE *stub, unsigned int slot, void *target )
     memcpy( stub + slot, &target, sizeof(target) );
 }
 
+static void *x64_fp_k32_thunk_target( const char *name )
+{
+    HMODULE kernel32 = NULL;
+    UNICODE_STRING us;
+    const IMAGE_EXPORT_DIRECTORY *exp;
+    const DWORD *names, *functions;
+    const WORD *ordinals;
+    ULONG size;
+    DWORD i;
+
+    RtlInitUnicodeString( &us, L"kernel32.dll" );
+    LdrGetDllHandle( NULL, 0, &us, &kernel32 );
+    if (!kernel32) return NULL;
+    if (!(exp = RtlImageDirectoryEntryToData( kernel32, TRUE, IMAGE_DIRECTORY_ENTRY_EXPORT, &size ))) return NULL;
+    names = (const DWORD *)((const BYTE *)kernel32 + exp->AddressOfNames);
+    ordinals = (const WORD *)((const BYTE *)kernel32 + exp->AddressOfNameOrdinals);
+    functions = (const DWORD *)((const BYTE *)kernel32 + exp->AddressOfFunctions);
+    for (i = 0; i < exp->NumberOfNames; i++)
+    {
+        const BYTE *k32;
+        DWORD rva;
+
+        if (strcmp( (const char *)kernel32 + names[i], name )) continue;
+        if (ordinals[i] >= exp->NumberOfFunctions) return NULL;
+        rva = functions[ordinals[i]];
+        if (rva >= (const BYTE *)exp - (const BYTE *)kernel32 &&
+            rva < (const BYTE *)exp - (const BYTE *)kernel32 + size)
+            return NULL;
+        k32 = (const BYTE *)kernel32 + rva;
+        if (k32[0] == 0xff && k32[1] == 0x25)
+        {
+            LONG rel;
+            memcpy( &rel, k32 + 2, sizeof(rel) );
+            return *(void **)(k32 + 6 + rel);
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
 static void madeira_x64_fastpath_install(void)
 {
     /* x64 fast path for EnterCriticalSection/LeaveCriticalSection/TryEnterCriticalSection.
-     * Default off (experimental). 1: an uncontended or recursive critical section is taken and
-     * released inside the x64 JIT code instead of a round trip into native ntdll (~100 cycles each,
-     * millions of calls a second in Dark Souls III); contention still goes to Wine's code. Read when a 64-bit program starts. */
-    BOOL cs = flag( L"MADEIRA_CS_X64", false );
+     * Default on. An uncontended or recursive critical section is taken and released inside the
+     * x64 JIT code instead of a round trip into native ntdll; contention still goes to Wine's
+     * code. 0: restore the ARM64EC round trip. Read when a 64-bit program starts. */
+    BOOL cs = flag( L"MADEIRA_CS_X64", TRUE );
     /* x64 fast path for TlsGetValue (kernelbase). Default on. 1 (or unset): a TLS
      * index below 64 is read in the x64 JIT code, without a round trip into native code. 0: restore the ARM64EC round trip. Read when a 64-bit program starts. */
     BOOL tls = flag( L"MADEIRA_TLS_X64", TRUE );
     /* x64 fast path for GetCurrentThreadId (kernel32 and kernelbase). Default on.
      * 0: restore the ARM64EC round trip. Read when a 64-bit program starts. */
     BOOL tid = flag( L"MADEIRA_TID_X64", TRUE );
+    /* x64 fast path for RtlQueryPerformanceCounter / QueryPerformanceCounter. Default on.
+     * Computes QPC ticks inline from rdtscp + calibrated 24 MHz offset within 1s sync windows;
+     * 0: restore the ARM64EC round trip. Read when a 64-bit program starts. */
+    BOOL qpc = flag( L"MADEIRA_QPC_X64", TRUE );
+    /* x64 fast path for exclusive and shared SRW locks (RtlAcquire/Release/TryAcquireSRWLock{Exclusive,Shared},
+     * also covering kernel32/kernelbase forwarders). Default on (automatically disabled when MADEIRA_SYNC_LEAN=0
+     * so SRW ring history stays intact). 0: restore the ARM64EC round trip. Read when a 64-bit program starts. */
+    BOOL srw_req = flag( L"MADEIRA_SRW_X64", TRUE );
+    BOOL sync_lean = flag( L"MADEIRA_SYNC_LEAN", TRUE );
+    BOOL srw = sync_lean && srw_req;
     BYTE *enter_ffs = NULL, *leave_ffs = NULL, *try_ffs = NULL, *unwait_ffs = NULL, *tls_ffs = NULL;
+    BYTE *qpc_ffs = NULL, *srw_acq_ffs = NULL, *srw_rel_ffs = NULL, *srw_try_ffs = NULL;
+    BYTE *srw_acq_sh_ffs = NULL, *srw_rel_sh_ffs = NULL, *srw_try_sh_ffs = NULL;
     void *enter_ec = NULL, *leave_ec = NULL, *try_ec = NULL, *unwait_ec = NULL, *tls_ec = NULL;
+    void *qpc_ec = NULL, *srw_acq_ec = NULL, *srw_rel_ec = NULL, *srw_try_ec = NULL;
+    void *srw_acq_sh_ec = NULL, *srw_rel_sh_ec = NULL, *srw_try_sh_ec = NULL;
     BYTE *page = NULL;
     SIZE_T size = 0x1000;
     ULONG old;
     HMODULE ntdll = NULL, kernelbase = NULL, kernel32 = NULL;
     UNICODE_STRING us;
+
+    if (srw_req && !sync_lean)
+        ERR( "[srw-x64] v1 skipped: MADEIRA_SYNC_LEAN=0 keeps SRW history ring active\n" );
 
     if (tid)
     {
@@ -310,7 +557,7 @@ static void madeira_x64_fastpath_install(void)
              kbase_ffs, kbase_ok ? "patched" : "skipped" );
     }
 
-    if (!cs && !tls) return;
+    if (!cs && !tls && !qpc && !srw) return;
 
     RtlInitUnicodeString( &us, L"ntdll.dll" );
     LdrGetDllHandle( NULL, 0, &us, &ntdll );
@@ -338,7 +585,32 @@ static void madeira_x64_fastpath_install(void)
             tls = FALSE;
         }
     }
-    if (!cs && !tls) return;
+    if (qpc)
+    {
+        if (!(qpc_ffs = x64_fp_find_ffs( ntdll, "RtlQueryPerformanceCounter", &qpc_ec )))
+        {
+            ERR( "[qpc-x64] v1 not installed: ntdll=%p\n", ntdll );
+            qpc = FALSE;
+        }
+    }
+    if (srw)
+    {
+        srw_acq_ffs    = x64_fp_find_ffs( ntdll, "RtlAcquireSRWLockExclusive", &srw_acq_ec );
+        srw_rel_ffs    = x64_fp_find_ffs( ntdll, "RtlReleaseSRWLockExclusive", &srw_rel_ec );
+        srw_try_ffs    = x64_fp_find_ffs( ntdll, "RtlTryAcquireSRWLockExclusive", &srw_try_ec );
+        srw_acq_sh_ffs = x64_fp_find_ffs( ntdll, "RtlAcquireSRWLockShared", &srw_acq_sh_ec );
+        srw_rel_sh_ffs = x64_fp_find_ffs( ntdll, "RtlReleaseSRWLockShared", &srw_rel_sh_ec );
+        srw_try_sh_ffs = x64_fp_find_ffs( ntdll, "RtlTryAcquireSRWLockShared", &srw_try_sh_ec );
+        if (!srw_acq_ffs || !srw_rel_ffs || !srw_try_ffs ||
+            !srw_acq_sh_ffs || !srw_rel_sh_ffs || !srw_try_sh_ffs)
+        {
+            ERR( "[srw-x64] v1 not installed: acq=%p rel=%p try=%p acq_sh=%p rel_sh=%p try_sh=%p\n",
+                 srw_acq_ffs, srw_rel_ffs, srw_try_ffs,
+                 srw_acq_sh_ffs, srw_rel_sh_ffs, srw_try_sh_ffs );
+            srw = FALSE;
+        }
+    }
+    if (!cs && !tls && !qpc && !srw) return;
 
     if (NtAllocateVirtualMemory( GetCurrentProcess(), (void **)&page, 0, &size,
                                  MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ))
@@ -355,6 +627,20 @@ static void madeira_x64_fastpath_install(void)
     memcpy( page + 0x100, cs_tryenter_x64, sizeof(cs_tryenter_x64) );
     memcpy( page + 0x180, tls_get_x64, sizeof(tls_get_x64) );
     x64_fp_fill_slot( page + 0x180, TLS_GET_SLOT, tls_ec );
+    memcpy( page + 0x200, qpc_x64, sizeof(qpc_x64) );
+    x64_fp_fill_slot( page + 0x200, QPC_STATE_SLOT, &ios_qpc_x64 );
+    x64_fp_fill_slot( page + 0x200, QPC_SLOW_SLOT, qpc_ec );
+    memcpy( page + 0x300, srw_acq_excl_x64, sizeof(srw_acq_excl_x64) );
+    x64_fp_fill_slot( page + 0x300, SRW_ACQ_SLOW_SLOT, srw_acq_ec );
+    memcpy( page + 0x380, srw_rel_excl_x64, sizeof(srw_rel_excl_x64) );
+    x64_fp_fill_slot( page + 0x380, SRW_REL_SLOW_SLOT, srw_rel_ec );
+    memcpy( page + 0x400, srw_try_excl_x64, sizeof(srw_try_excl_x64) );
+    memcpy( page + 0x480, srw_acq_shared_x64, sizeof(srw_acq_shared_x64) );
+    x64_fp_fill_slot( page + 0x480, SRW_ACQ_SH_SLOW_SLOT, srw_acq_sh_ec );
+    memcpy( page + 0x500, srw_rel_shared_x64, sizeof(srw_rel_shared_x64) );
+    x64_fp_fill_slot( page + 0x500, SRW_REL_SH_SLOW_SLOT, srw_rel_sh_ec );
+    memcpy( page + 0x580, srw_try_shared_x64, sizeof(srw_try_shared_x64) );
+    x64_fp_fill_slot( page + 0x580, SRW_TRY_SH_SLOW_SLOT, srw_try_sh_ec );
     NtProtectVirtualMemory( GetCurrentProcess(), (void **)&page, &size, PAGE_EXECUTE_READ, &old );
     NtFlushInstructionCache( GetCurrentProcess(), page, size );
 
@@ -372,22 +658,31 @@ static void madeira_x64_fastpath_install(void)
     if (tls)
     {
         BOOL ok = x64_fp_redirect( tls_ffs, page + 0x180 );
-        void *k32_thunk_target = NULL;
-        BYTE *k32;
-
-        /* kernel32's TlsGetValue is an x64 `jmp [rip+x]` through its import of kernelbase's; it only
-         * reaches the stub if that slot holds kernelbase's x64 entry. Report which. */
-        RtlInitUnicodeString( &us, L"kernel32.dll" );
-        LdrGetDllHandle( NULL, 0, &us, &kernel32 );
-        if (kernel32 && (k32 = RtlFindExportedRoutineByName( kernel32, "TlsGetValue" )) &&
-            k32[0] == 0xff && k32[1] == 0x25)
-        {
-            LONG rel;
-            memcpy( &rel, k32 + 2, sizeof(rel) );
-            k32_thunk_target = *(void **)(k32 + 6 + rel);
-        }
+        void *k32_thunk_target = x64_fp_k32_thunk_target( "TlsGetValue" );
         ERR( "[tls-x64] v1 %s TlsGetValue=%p->%p (ec %p); kernel32 thunk -> %p (%s)\n",
              ok ? "installed" : "FAILED", tls_ffs, page + 0x180, tls_ec, k32_thunk_target,
              k32_thunk_target == tls_ffs ? "covered" : "NOT covered: kernel32 callers keep the EC round trip" );
+    }
+    if (qpc)
+    {
+        BOOL ok = x64_fp_redirect( qpc_ffs, page + 0x200 );
+        void *k32_thunk_target = x64_fp_k32_thunk_target( "QueryPerformanceCounter" );
+        ERR( "[qpc-x64] v1 %s RtlQueryPerformanceCounter=%p->%p (ec %p state %p); kernel32 thunk -> %p (%s)\n",
+             ok ? "installed" : "FAILED", qpc_ffs, page + 0x200, qpc_ec, &ios_qpc_x64, k32_thunk_target,
+             k32_thunk_target == qpc_ffs ? "covered" : "NOT covered: kernel32 thunk mismatch" );
+    }
+    if (srw)
+    {
+        BOOL ok = x64_fp_redirect( srw_acq_ffs, page + 0x300 ) &&
+                  x64_fp_redirect( srw_rel_ffs, page + 0x380 ) &&
+                  x64_fp_redirect( srw_try_ffs, page + 0x400 ) &&
+                  x64_fp_redirect( srw_acq_sh_ffs, page + 0x480 ) &&
+                  x64_fp_redirect( srw_rel_sh_ffs, page + 0x500 ) &&
+                  x64_fp_redirect( srw_try_sh_ffs, page + 0x580 );
+        ERR( "[srw-x64] v1 %s acq=%p->%p rel=%p->%p try=%p->%p acq_sh=%p->%p rel_sh=%p->%p try_sh=%p->%p (ec %p %p %p / %p %p %p) stubs=%p\n",
+             ok ? "installed" : "PARTIAL", srw_acq_ffs, page + 0x300, srw_rel_ffs, page + 0x380,
+             srw_try_ffs, page + 0x400, srw_acq_sh_ffs, page + 0x480, srw_rel_sh_ffs, page + 0x500,
+             srw_try_sh_ffs, page + 0x580, srw_acq_ec, srw_rel_ec, srw_try_ec,
+             srw_acq_sh_ec, srw_rel_sh_ec, srw_try_sh_ec, page );
     }
 }
